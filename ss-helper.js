@@ -1,5 +1,5 @@
 /* ============================================================
- * SS HELPER v1.0 — Songscription Helper (console tool)
+ * SS HELPER v1.1 — Songscription Helper (console tool)
  * ------------------------------------------------------------
  * Dán vào DevTools Console trên trang songscription.ai
  * TRƯỚC khi upload / bấm transcribe.
@@ -10,19 +10,27 @@
  * của gói Plus/Pro) — hàng trả phí thì không lấy.
  *
  * Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true)
- *       ssAudio() | ssLog() | ssCopy() | ssClear() | ssPanel()
+ *       ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog()
+ *       ssCopy() | ssClear() | ssPanel()
+ *
+ * v1.1: tên file = tên bài hát (giữ chữ có dấu), ssMerge() ghép
+ *       các đoạn MP3, giảm lag (không rò interval, không clone stream).
  * ============================================================ */
 (function () {
   'use strict';
 
   var TAG = '%c[SS]';
   var CSS = 'color:#fff;background:#6d28d9;padding:1px 5px;border-radius:3px;font-weight:bold';
-  var V = '1.0';
+  var V = '1.1';
   var LS_LOG = '__SS_LOG_V1__';
+  var LS_TITLE = '__SS_TITLE_V1__';
 
   if (window.__SS_HELPER__) {
     console.log(TAG + ' Tool da co san (v' + window.__SS_HELPER__.version + '). Go ssHelp() de xem huong dan.', CSS);
-    try { window.__SS_HELPER__.panel(); } catch (e) {}
+    if (window.__SS_HELPER__.version !== '1.1') {
+      console.log(TAG + ' Dang chay ban cu v' + window.__SS_HELPER__.version + ' → reload trang (F5) roi dan lai file moi de nap v1.1.', CSS);
+    }
+    try { window.__SS_HELPER__.panel(true); } catch (e) {}
     return;
   }
 
@@ -128,14 +136,118 @@
     return { width: W, scaled: scaled, parts: parts };
   }
 
+  /* ---- tên file theo tên bài hát (giữ nguyên chữ có dấu) ---- */
+
+  var TITLE_EXT = /\.(mp3|m4a|m4b|aac|wav|wave|ogg|oga|opus|flac|weba|webm|mp4|m4v|mov|mkv|mid|midi|rmi|pdf|xml|musicxml|mxl)$/i;
+  var TITLE_BAD = /^(songscription|songscription\.ai|home|dashboard|untitled|new song|transcribe|loading\.{0,3})$/i;
+  var TITLE_URL = /(song|transcri|score|track|job|sheet|project|upload|file|library)/i;
+  var TITLE_SKIP = /(user|account|credit|billing|subscri|plan|pricing|session|auth|login|me$)/i;
+  var TITLE_KEYS = ['title', 'songTitle', 'song_title', 'songName', 'song_name', 'trackTitle', 'track_title',
+    'fileName', 'file_name', 'filename', 'originalFilename', 'original_filename', 'originalName', 'original_name'];
+
+  function cleanTitle(raw) {
+    var s = String(raw == null ? '' : raw);
+    try { s = s.normalize('NFC'); } catch (e) {}
+    s = s.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return s.replace(TITLE_EXT, '').trim();
+  }
+
+  function isGoodTitle(s) {
+    if (!s || s.length > 200) return false;
+    if (TITLE_BAD.test(s)) return false;
+    if (/^https?:\/\//i.test(s)) return false;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) || /^[0-9a-f]{24,}$/i.test(s)) return false;
+    return true;
+  }
+
+  // Tên an toàn cho file: bỏ ký tự cấm của Windows/macOS, GIỮ chữ có dấu và khoảng trắng
+  function fileSafe(name, max) {
+    var s = cleanTitle(name)
+      .replace(/[\\\/:*?"<>|]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/^[.\s]+|[.\s]+$/g, '');
+    var lim = max || 100;
+    var cps = Array.from(s);
+    if (cps.length > lim) s = cps.slice(0, lim).join('').replace(/[.\s]+$/g, '');
+    return s || 'songscription';
+  }
+
+  function stripSiteName(t) {
+    return String(t || '')
+      .replace(/\s*[|–—·-]\s*songscription(\.ai)?\s*$/i, '')
+      .replace(/^\s*songscription(\.ai)?\s*[|–—·-]\s*/i, '')
+      .trim();
+  }
+
+  function uniqName(used, base, ext, multi) {
+    var n = multi ? 1 : 0, nm;
+    do {
+      nm = base + (n ? ' (' + n + ')' : '') + ext;
+      n++;
+    } while (used[nm.toLowerCase()]);
+    used[nm.toLowerCase()] = 1;
+    return nm;
+  }
+
+  // so sánh "part2" < "part10"
+  function naturalCmp(a, b) {
+    var ax = String(a).match(/\d+|\D+/g) || [], bx = String(b).match(/\d+|\D+/g) || [];
+    var n = Math.min(ax.length, bx.length), i, x, y, d;
+    for (i = 0; i < n; i++) {
+      x = ax[i]; y = bx[i];
+      if (x === y) continue;
+      if (/^\d/.test(x) && /^\d/.test(y)) {
+        d = Number(x) - Number(y);
+        if (d) return d;
+      }
+      return x < y ? -1 : 1;
+    }
+    return ax.length - bx.length;
+  }
+
+  /* ---- ghép MP3: nối frame, bỏ tag ID3 thừa ở các đoạn sau ---- */
+
+  function id3v2Len(u8) {
+    if (u8.length >= 10 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) {
+      var size = ((u8[6] & 0x7f) << 21) | ((u8[7] & 0x7f) << 14) | ((u8[8] & 0x7f) << 7) | (u8[9] & 0x7f);
+      var footer = (u8[5] & 0x10) ? 10 : 0;
+      return Math.min(u8.length, 10 + size + footer);
+    }
+    return 0;
+  }
+
+  function hasId3v1(u8) {
+    var n = u8.length;
+    return n >= 128 && u8[n - 128] === 0x54 && u8[n - 127] === 0x41 && u8[n - 126] === 0x47;
+  }
+
+  // bufs: mảng ArrayBuffer theo đúng thứ tự phát → mảng Uint8Array để đưa thẳng vào new Blob()
+  function mergeMp3Parts(bufs) {
+    var parts = [], i, u8, s, e;
+    for (i = 0; i < bufs.length; i++) {
+      u8 = new Uint8Array(bufs[i]);
+      s = i === 0 ? 0 : id3v2Len(u8);
+      e = (i < bufs.length - 1 && hasId3v1(u8)) ? u8.length - 128 : u8.length;
+      if (e > s) parts.push(u8.subarray(s, e));
+    }
+    return parts;
+  }
+
   /* ============ STATE ============ */
+
+  var MAX_ONE = 60 * 1024 * 1024;    // 1 file media tối đa giữ trong RAM
+  var MAX_ALL = 200 * 1024 * 1024;   // tổng RAM cho blob; vượt thì bỏ file cũ nhất
+  var realFetch = null;
+  var panelTimer = null;
+  var saveTimer = null;
 
   var state = {
     calls: [],
-    blobs: {},        // absUrl -> {blob, type, size, t}
+    blobs: {},        // absUrl -> {blob, type, size, t, at}
+    memBytes: 0,
+    hints: { manual: null, api: null, upload: null },   // gợi ý tên bài: {v, t}
     lastCopied: null,
-    restored: 0,
-    _sinceSave: 0
+    restored: 0
   };
 
   function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
@@ -161,6 +273,151 @@
     } catch (e) {}
   }
 
+  // Ghi localStorage tối đa ~1 lần / 2.5s (trước đây cứ 8 request ghi 1 lần → giật khi reload/tải nhiều)
+  function scheduleSave() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(function () { saveTimer = null; persistLog(); }, 2500);
+  }
+
+  /* ============ TÊN BÀI HÁT ============ */
+
+  function setHint(kind, v, force) {
+    v = cleanTitle(v);
+    if (force ? !v : !isGoodTitle(v)) return false;
+    state.hints[kind] = { v: v, t: Date.now() };
+    return true;
+  }
+
+  function domTitle() {
+    try {
+      var m = document.querySelector('meta[property="og:title"]');
+      var t = cleanTitle(stripSiteName(m && m.getAttribute('content')));
+      if (isGoodTitle(t)) return t;
+      var h = document.querySelector('h1');
+      t = h ? cleanTitle(h.textContent) : '';
+      if (isGoodTitle(t)) return t;
+      t = cleanTitle(stripSiteName(document.title));
+      if (isGoodTitle(t)) return t;
+    } catch (e) {}
+    return '';
+  }
+
+  // Thứ tự ưu tiên: gõ tay → (API / file upload, cái nào mới hơn) → tiêu đề trang
+  function titleCandidates() {
+    var list = [], h = state.hints, rec = [];
+    if (h.manual) list.push({ src: 'gõ tay (ssTitle)', v: h.manual.v });
+    if (h.api) rec.push({ src: 'API', v: h.api.v, t: h.api.t });
+    if (h.upload) rec.push({ src: 'file upload', v: h.upload.v, t: h.upload.t });
+    rec.sort(function (a, b) { return b.t - a.t; });
+    list = list.concat(rec);
+    var d = domTitle();
+    if (d) list.push({ src: 'trang web', v: d });
+    return list;
+  }
+
+  function getTitle() {
+    var c = titleCandidates();
+    return c.length ? c[0].v : 'songscription';
+  }
+
+  function findTitleIn(node, depth, allowName) {
+    if (!node || depth > 3) return '';
+    var i, v, r;
+    if (Array.isArray(node)) return node.length === 1 ? findTitleIn(node[0], depth + 1, allowName) : '';
+    if (typeof node !== 'object' || 'email' in node) return '';
+    var keys = allowName ? TITLE_KEYS.concat(['name']) : TITLE_KEYS;
+    for (i = 0; i < keys.length; i++) {
+      v = node[keys[i]];
+      if (typeof v === 'string') {
+        v = cleanTitle(v);
+        if (isGoodTitle(v)) return v;
+      }
+    }
+    var ks = Object.keys(node);
+    for (i = 0; i < ks.length && i < 40; i++) {
+      v = node[ks[i]];
+      if (v && typeof v === 'object') {
+        r = findTitleIn(v, depth + 1, allowName);
+        if (r) return r;
+      }
+    }
+    return '';
+  }
+
+  // Đọc tên bài trong JSON trả về của API (chỉ các endpoint liên quan bài hát, bỏ user/plan/billing…)
+  function scanTitleText(url, text) {
+    try {
+      if (!text || text.length > 200000) return;
+      var f = String(text).replace(/^\s+/, '').charAt(0);
+      if (f !== '{' && f !== '[') return;
+      var path = new URL(url, 'http://x.local').pathname;
+      if (!TITLE_URL.test(path) || TITLE_SKIP.test(path)) return;
+      var t = findTitleIn(JSON.parse(text), 0, /(song|transcri|score|track|job|sheet)/i.test(path));
+      if (t) setHint('api', t);
+    } catch (e) {}
+  }
+
+  function noteUpload(file) {
+    try {
+      if (file && typeof file.name === 'string' && file.name && !/^blob$/i.test(file.name)) setHint('upload', file.name);
+    } catch (e) {}
+  }
+
+  function hookUploads() {
+    try {
+      document.addEventListener('change', function (e) {
+        var t = e && e.target;
+        if (t && t.tagName === 'INPUT' && t.type === 'file' && t.files && t.files[0]) noteUpload(t.files[0]);
+      }, true);
+      document.addEventListener('drop', function (e) {
+        var f = e && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) noteUpload(f);
+      }, true);
+    } catch (e) {}
+    try {
+      var oa = FormData.prototype.append;
+      FormData.prototype.append = function (k, v, fn) {
+        try {
+          if (v && typeof v === 'object' && typeof v.size === 'number' && (fn || typeof v.name === 'string')) {
+            noteUpload({ name: fn || v.name });
+          }
+        } catch (e) {}
+        return oa.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+
+  // ssTitle() → xem tên đang dùng + nguồn | ssTitle('Tên bài') → đặt tay | ssTitle('') → bỏ đặt tay
+  function ssTitle(name) {
+    if (name === '') {
+      state.hints.manual = null;
+      lsDel(LS_TITLE);
+    } else if (name != null) {
+      if (!setHint('manual', name, true)) { logBox('Tên không hợp lệ.', '#f87171'); return getTitle(); }
+      try { lsSet(LS_TITLE, JSON.stringify({ v: state.hints.manual.v, p: location.pathname })); } catch (e) {}
+      logBox('Đã đặt tên bài: ' + state.hints.manual.v, '#34d399');
+      return state.hints.manual.v;
+    }
+    var cands = titleCandidates();
+    console.log(TAG + ' Tên file sẽ dùng: "' + fileSafe(getTitle()) + '"', CSS);
+    if (cands.length) {
+      try { console.table(cands.map(function (c, i) { return { '#': i + 1, nguon: c.src, ten: c.v }; })); } catch (e) {}
+    } else {
+      console.log(TAG + ' Chưa đoán được tên bài. Đặt tay: ssTitle("Tên bài")', CSS);
+    }
+    logBox('Tên bài: ' + getTitle(), '#60a5fa');
+    return getTitle();
+  }
+
+  function loadTitle() {
+    try {
+      var raw = lsGet(LS_TITLE);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      if (o && o.v && o.p === location.pathname) setHint('manual', o.v, true);
+    } catch (e) {}
+  }
+
   /* ============ RECORD ============ */
 
   function record(kind, method, url, status, info) {
@@ -183,24 +440,38 @@
       };
       state.calls.push(ent);
       if (state.calls.length > 400) state.calls.splice(0, state.calls.length - 400);
-      state._sinceSave++;
-      if (state._sinceSave >= 8) { persistLog(); state._sinceSave = 0; }
-      if (cl.media) captureMedia(url, info.res);
+      scheduleSave();
+      if (cl.media) captureMedia(url, info.res, info.blob);
       return ent;
     } catch (e) { return null; }
   }
 
-  function captureMedia(url, res) {
+  function holdBlob(key, b) {
+    if (!b || !b.size || b.size > MAX_ONE) return;
+    if (state.blobs[key]) state.memBytes -= state.blobs[key].size;
+    state.blobs[key] = { blob: b, type: b.type, size: b.size, t: nowStr(), at: Date.now() };
+    state.memBytes += b.size;
+    if (state.memBytes > MAX_ALL) {            // giữ RAM trong giới hạn: bỏ file cũ nhất trước
+      var keys = Object.keys(state.blobs).sort(function (x, y) { return state.blobs[x].at - state.blobs[y].at; });
+      for (var i = 0; i < keys.length - 1 && state.memBytes > MAX_ALL; i++) {
+        state.memBytes -= state.blobs[keys[i]].size;
+        delete state.blobs[keys[i]];
+      }
+    }
+    logBox('Đã giữ sẵn media: ' + trimUrl(key, 80) + ' (' + Math.round(b.size / 1024) + ' KB) → bấm AUDIO/MIDI để tải', '#eab308');
+  }
+
+  function captureMedia(url, res, blob) {
     var key = absUrl(url);
     if (state.blobs[key]) return;
     try {
+      if (blob) { holdBlob(key, blob); return; }
       if (!res || typeof res.clone !== 'function') return;
-      res.clone().blob().then(function (b) {
-        if (!b || !b.size) return;
-        if (b.size > 80 * 1024 * 1024) return; // 80MB guard
-        state.blobs[key] = { blob: b, type: b.type, size: b.size, t: nowStr() };
-        logBox('Đã giữ sẵn audio: ' + trimUrl(key, 80) + ' (' + Math.round(b.size / 1024) + ' KB) → bấm AUDIO để tải', '#eab308');
-      }).catch(function () {});
+      if (res.status === 206) return;          // response từng phần (range) → không phải file đủ
+      var len = 0;
+      try { len = Number(res.headers.get('content-length')) || 0; } catch (e) {}
+      if (len > MAX_ONE) return;               // quá lớn: không clone/đọc vào RAM
+      res.clone().blob().then(function (b) { holdBlob(key, b); }).catch(function () {});
     } catch (e) {}
   }
 
@@ -209,6 +480,7 @@
   function hookFetch() {
     if (typeof window.fetch !== 'function') return;
     var of = window.fetch;
+    realFetch = of;
     window.fetch = function (input, init) {
       var url, method;
       try {
@@ -225,9 +497,12 @@
             try { sz = Number(res.headers.get('content-length')) || 0; } catch (e) {}
             var cl = classify(url, ct);
             var prev = null;
-            if (!cl.media && /\bjson\b|\btext\b/i.test(ct) && (sz === 0 || sz < 300000)) {
+            // KHÔNG clone stream (SSE/ndjson) và không đọc body không rõ kích thước nếu không phải JSON
+            if (!cl.media && /\bjson\b|\btext\b/i.test(ct) && !/event-stream|ndjson/i.test(ct) &&
+                (sz > 0 ? sz < 300000 : /\bjson\b/i.test(ct))) {
               try {
                 res.clone().text().then(function (tx) {
+                  scanTitleText(url, tx);
                   var cur = null;
                   for (var i = state.calls.length - 1; i >= 0; i--) {
                     if (state.calls[i].u === trimUrl(url, 160) && !state.calls[i].p) { cur = state.calls[i]; break; }
@@ -252,49 +527,62 @@
     } catch (e) {}
   }
 
+  // Hook bằng prototype (không thay cả class XMLHttpRequest) → nhẹ hơn, không phá instanceof / thư viện của trang
+  function onXhrLoad() {
+    var x = this;
+    try {
+      var u = x.__ss_u, m = x.__ss_m || 'GET';
+      if (!u || /^(blob:|data:)/i.test(u)) return;
+      var ct = '', sz = 0, prev = null, blob = null;
+      try { ct = x.getResponseHeader('content-type') || ''; } catch (e) {}
+      try { sz = Number(x.getResponseHeader('content-length')) || 0; } catch (e) {}
+      var rt = x.responseType || '';
+      if (!sz) {
+        try {
+          if (rt === 'arraybuffer') sz = x.response ? x.response.byteLength : 0;
+          else if (rt === 'blob') sz = x.response ? x.response.size : 0;
+          else if (rt === '' || rt === 'text') sz = (x.responseText || '').length;
+        } catch (e) { sz = 0; }
+      }
+      if (rt === '' || rt === 'text') {
+        if (/\bjson\b|\btext\b/i.test(ct) && sz < 300000) {
+          var tx = String(x.responseText || '');
+          prev = tx.slice(0, 600);
+          scanTitleText(u, tx);
+        }
+      } else if (classify(u, ct).media && x.status === 200 && x.response) {
+        try {
+          if (rt === 'blob') blob = x.response;
+          else if (rt === 'arraybuffer') blob = new Blob([x.response], { type: ct || '' });
+        } catch (e) {}
+      }
+      record('xhr', m, u, x.status, { ct: ct, sz: sz, prev: prev, blob: blob });
+    } catch (e) {}
+  }
+
+  function onXhrError() {
+    try { if (this.__ss_u) record('xhr', this.__ss_m || 'GET', this.__ss_u, 'ERR', { ct: '', sz: 0 }); } catch (e) {}
+  }
+
   function hookXHR() {
     if (typeof window.XMLHttpRequest !== 'function') return;
-    var OX = window.XMLHttpRequest;
-    function PX() {
-      var x = new OX();
-      var _m = 'GET', _u = '';
-      var oOpen = x.open;
-      x.open = function (m, u) {
-        try { _m = String(m || 'GET'); _u = absUrl(u); } catch (e) {}
-        return oOpen.apply(x, arguments);
-      };
-      x.addEventListener('load', function () {
-        try {
-          if (!_u || /^(blob:|data:)/i.test(_u)) return;
-          var ct = ''; var sz = 0;
-          try { ct = x.getResponseHeader('content-type') || ''; } catch (e) {}
-          try { sz = Number(x.getResponseHeader('content-length')) || 0; } catch (e) {}
-          if (!sz) {
-            try { sz = x.response ? (x.response.byteLength !== undefined ? x.response.byteLength : String(x.response).length) : 0; } catch (e) { sz = 0; }
-          }
-          var prev = null;
-          if (/\bjson\b|\btext\b/i.test(ct) && sz < 300000) {
-            try {
-              if (typeof x.responseType === 'undefined' || x.responseType === '' || x.responseType === 'text') {
-                prev = String(x.responseText || '').slice(0, 600);
-              }
-            } catch (e) {}
-          }
-          record('xhr', _m, _u, x.status, { ct: ct, sz: sz, prev: prev });
-        } catch (e) {}
-      });
-      x.addEventListener('error', function () {
-        try { if (_u) record('xhr', _m, _u, 'ERR', { ct: '', sz: 0 }); } catch (e) {}
-      });
-      return x;
-    }
-    try {
-      PX.prototype = OX.prototype;
-      ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'].forEach(function (k, i) {
-        try { PX[k] = OX[k]; } catch (e) {}
-      });
-      window.XMLHttpRequest = PX;
-    } catch (e) {}
+    var proto = window.XMLHttpRequest.prototype;
+    if (!proto || !proto.open || !proto.send) return;
+    var oOpen = proto.open, oSend = proto.send;
+    proto.open = function (m, u) {
+      try { this.__ss_m = String(m || 'GET'); this.__ss_u = absUrl(u); } catch (e) {}
+      return oOpen.apply(this, arguments);
+    };
+    proto.send = function () {
+      try {
+        if (!this.__ss_hooked) {
+          this.__ss_hooked = true;
+          this.addEventListener('load', onXhrLoad);
+          this.addEventListener('error', onXhrError);
+        }
+      } catch (e) {}
+      return oSend.apply(this, arguments);
+    };
   }
 
   /* ============ DOWNLOAD CORE ============ */
@@ -430,6 +718,7 @@
       return { ok: false, files: [], skipped: [], reason: 'no-sheet' };
     }
     var imgs = [], skipped = [], files = [], r, i, j;
+    var base = fileSafe(getTitle());
     var nCv = 0, nSvg = 0;
     for (i = 0; i < jobs.length; i++) {
       j = jobs[i];
@@ -474,7 +763,7 @@
         await new Promise(function (resolve) {
           c.toBlob(function (b) {
             if (b) {
-              var nm = 'ss-sheet-full-' + (i + 1) + '.png';
+              var nm = base + ' - sheet' + (layout.parts.length > 1 ? ' ' + (i + 1) : '') + '.png';
               dlBlob(nm, b);
               files.push(nm);
             }
@@ -489,7 +778,7 @@
       for (i = 0; i < imgs.length; i++) {
         var isCv = imgs[i].ktype === 'canvas';
         var idx = isCv ? ++nCv : ++nSvg;
-        var nm = 'ss-sheet-' + (isCv ? 'cv' : 'svg') + '-' + idx + '.png';
+        var nm = base + ' - sheet' + (imgs.length > 1 ? ' ' + (files.length + 1) : '') + '.png';
         dlBlob(nm, imgs[i].blob);
         files.push(nm);
         await sleep(400);
@@ -526,43 +815,100 @@
     return list.filter(function (u, ix, a) { return a.indexOf(u) === ix; });
   }
 
-  async function ssAudio() {
-    var list = pageMediaSources();
-    if (!list.length) {
-      logBox('Không thấy file audio/video nào. Playback của trang nhiều khi sinh âm bằng WebAudio (không có file để tải) → chỉ nghe được trên trang. Vẫn có thể có file ẩn: bấm SCAN hoặc ssLog() xem các request media.', '#f87171');
-      return { ok: false, files: [], failed: [], reason: 'no-media' };
-    }
-    var files = [], failed = [], i;
+  // Lấy blob của 1 URL: ưu tiên bản đã giữ sẵn; không có thì tải bằng fetch GỐC (không qua hook → không log/clone thừa)
+  async function loadMedia(url) {
+    if (state.blobs[url]) return state.blobs[url].blob;
+    var r = await (realFetch || window.fetch).call(window, url, { credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    var b = await r.blob();
+    if (!b.size) throw new Error('file rỗng');
+    return b;
+  }
+
+  // keep(ext) quyết định có lấy loại file đó không; loại đã biết từ đuôi URL thì bỏ qua luôn, khỏi tải
+  async function gatherMedia(keep) {
+    var list = pageMediaSources(), items = [], failed = [], i;
     for (i = 0; i < list.length; i++) {
       var url = list[i];
       try {
-        var blob = null;
-        var type = '';
-        if (state.blobs[url]) {
-          blob = state.blobs[url].blob;
-          type = blob.type || state.blobs[url].type || '';
-        } else {
-          var r = await fetch(url, { credentials: 'include' });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          blob = await r.blob();
-          if (!blob.size) throw new Error('file rỗng');
-          type = blob.type || '';
-        }
-        var nm = 'ss-audio-' + (files.length + 1) + guessExt(type, url);
-        dlBlob(nm, blob);
-        files.push(nm);
-        await sleep(400);
+        var ue = guessExt('', url);
+        if (keep && ue !== '.bin' && !keep(ue)) continue;
+        var b = await loadMedia(url);
+        var ext = guessExt(b.type || (state.blobs[url] && state.blobs[url].type) || '', url);
+        if (keep && !keep(ext)) continue;
+        items.push({ url: url, blob: b, ext: ext });
       } catch (e) {
         failed.push({ url: trimUrl(url, 100), err: String(e && e.message || e).slice(0, 120) });
       }
     }
+    return { items: items, failed: failed, total: list.length };
+  }
+
+  async function downloadItems(items, base) {
+    var used = {}, counts = {}, files = [], i;
+    items.forEach(function (it) { counts[it.ext] = (counts[it.ext] || 0) + 1; });
+    for (i = 0; i < items.length; i++) {
+      var nm = uniqName(used, base, items[i].ext, counts[items[i].ext] > 1);
+      if (dlBlob(nm, items[i].blob)) files.push(nm);
+      await sleep(400);
+    }
+    return files;
+  }
+
+  async function ssAudio(keep, label) {
+    label = label || 'audio';
+    var g = await gatherMedia(keep || null);
+    if (!g.total) {
+      logBox('Không thấy file audio/video nào. Playback của trang nhiều khi sinh âm bằng WebAudio (không có file để tải) → chỉ nghe được trên trang. Vẫn có thể có file ẩn: bấm SCAN hoặc ssLog() xem các request media.', '#f87171');
+      return { ok: false, files: [], failed: [], reason: 'no-media' };
+    }
+    if (!g.items.length) {
+      logBox('Không có file ' + label + ' nào trong số ' + g.total + ' media trang đã tải' + (g.failed.length ? ' (' + g.failed.length + ' lỗi)' : '') + '.', '#f87171');
+      return { ok: false, files: [], failed: g.failed, reason: 'none-matched' };
+    }
+    var base = fileSafe(getTitle());
+    var files = await downloadItems(g.items, base);
     if (files.length) {
-      logBox('Đã tải ' + files.length + ' file audio' + (failed.length ? ' (' + failed.length + ' lỗi)' : ''), '#34d399');
-      if (failed.length) console.log(TAG + ' URL lỗi (thử mở tab mới vẫn tải được):', CSS, failed);
+      logBox('Đã tải ' + files.length + ' file ' + label + ' tên "' + base + '"' + (g.failed.length ? ' (' + g.failed.length + ' lỗi)' : ''), '#34d399');
+      if (g.failed.length) console.log(TAG + ' URL lỗi (thử mở tab mới vẫn tải được):', CSS, g.failed);
     } else {
       logBox('Có media nhưng tải không thành công (CORS/auth). Mở URL bằng tab mới vẫn tải được — xem ssLog().', '#f87171');
     }
-    return { ok: files.length > 0, files: files, failed: failed };
+    return { ok: files.length > 0, files: files, failed: g.failed };
+  }
+
+  // Chỉ file .mid mà TRANG ĐÃ TỰ TẢI về trình duyệt. Không gọi API xuất MIDI, không mở khóa gói trả phí.
+  function ssMidi() {
+    return ssAudio(function (ext) { return ext === '.mid'; }, 'MIDI');
+  }
+
+  // Ghép các đoạn .mp3 trang đã tải thành 1 file: sắp theo số trong tên (part2 < part10), bỏ tag ID3 ở đoạn sau
+  async function ssMerge() {
+    var g = await gatherMedia(function (ext) { return ext === '.mp3'; });
+    var items = g.items;
+    if (items.length < 2) {
+      logBox(items.length ? 'Chỉ có 1 file MP3 → không cần ghép, dùng AUDIO để tải.' : 'Không thấy đoạn MP3 nào để ghép (ssScan() xem trang có media gì).', '#f87171');
+      return { ok: false, files: [], reason: items.length ? 'single' : 'no-mp3', failed: g.failed };
+    }
+    var allHttp = items.every(function (it) { return /^https?:/i.test(it.url); });
+    if (allHttp) {
+      items.sort(function (a, b) {
+        var pa = '', pb = '';
+        try { pa = new URL(a.url).pathname; pb = new URL(b.url).pathname; } catch (e) {}
+        return naturalCmp(pa, pb);
+      });
+    }
+    var bufs = [];
+    for (var i = 0; i < items.length; i++) bufs.push(await items[i].blob.arrayBuffer());
+    var merged = new Blob(mergeMp3Parts(bufs), { type: 'audio/mpeg' });
+    var nm = fileSafe(getTitle()) + '.mp3';
+    dlBlob(nm, merged);
+    try {
+      console.log(TAG + ' Thứ tự ghép (' + items.length + ' đoạn → ' + Math.round(merged.size / 1024) + ' KB):', CSS,
+        items.map(function (it, ix) { return (ix + 1) + '. ' + trimUrl(it.url, 90) + ' (' + Math.round(it.blob.size / 1024) + ' KB)'; }));
+    } catch (e) {}
+    logBox('Đã ghép ' + items.length + ' đoạn MP3 → ' + nm + ' (sai thứ tự? xem log rồi đổi tên đoạn hoặc báo mình)', '#34d399');
+    return { ok: true, files: [nm], parts: items.length, size: merged.size, failed: g.failed };
   }
 
   /* ============ LOG / COPY ============ */
@@ -621,11 +967,12 @@
 
   function ssClear() {
     var n = state.calls.length;
+    var nb = Object.keys(state.blobs).length;
     state.calls = [];
     state.blobs = {};
-    state._sinceSave = 0;
+    state.memBytes = 0;
     lsDel(LS_LOG);
-    logBox('Đã xóa ' + n + ' log + ' + Object.keys(state.blobs).length + ' blob trong bộ nhớ', '#fbbf24');
+    logBox('Đã xóa ' + n + ' log + ' + nb + ' blob trong bộ nhớ', '#fbbf24');
     return n;
   }
 
@@ -694,9 +1041,20 @@
     } catch (e) {}
   }
 
-  function panel() {
+  function stopPanelTimer() {
+    if (panelTimer) { try { clearInterval(panelTimer); } catch (e) {} panelTimer = null; }
+  }
+
+  // panel() = bật/tắt · panel(true) = chỉ đảm bảo đang hiện
+  function panel(force) {
     var old = document.getElementById('ss-panel');
-    if (old) { old.remove(); return null; }
+    if (old) {
+      if (force) return old;
+      old.remove();
+      stopPanelTimer();
+      return null;
+    }
+    stopPanelTimer();
     var P = mkEl('div', {
       position: 'fixed', right: '14px', bottom: '14px', zIndex: 2147483647,
       background: '#0d0d1a', color: '#e5e5f0', border: '1px solid #7c3aed',
@@ -707,11 +1065,19 @@
     var head = mkEl('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' });
     var title = mkEl('b', { color: '#c4b5fd' }, 'SS HELPER v' + V);
     var close = mkEl('span', { cursor: 'pointer', color: '#8888aa', padding: '0 4px' }, '✕');
-    close.addEventListener('click', function () { try { P.remove(); } catch (e) {} });
+    close.addEventListener('click', function () { try { P.remove(); } catch (e) {} stopPanelTimer(); });
     head.appendChild(title);
     head.appendChild(close);
-    var cnt = mkEl('div', { color: '#9ca3af', marginBottom: '6px', whiteSpace: 'nowrap' }, '...');
+    var cnt = mkEl('div', { color: '#9ca3af', marginBottom: '2px', whiteSpace: 'nowrap' }, '...');
     cnt.id = 'ss-panel-cnt';
+    var ttl = mkEl('div', { color: '#c4b5fd', marginBottom: '6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: 'pointer' }, '');
+    ttl.title = 'Bấm để đổi tên bài hát dùng cho tên file';
+    ttl.addEventListener('click', function () {
+      try {
+        var v = window.prompt('Tên bài hát dùng cho tên file (để trống = tự đoán lại):', getTitle());
+        if (v !== null) ssTitle(String(v).trim());
+      } catch (e) {}
+    });
     var status = mkEl('div', { color: '#9ca3af', marginTop: '6px', maxHeight: '48px', overflow: 'hidden' }, 'Sẵn sàng.');
     status.id = 'ss-panel-status';
     var btns = mkEl('div', {});
@@ -720,6 +1086,9 @@
       ['SHEET PNG', function () { ssSheet(false); }, '#a78bfa'],
       ['GHÉP 1 ẢNH', function () { ssSheet(true); }, '#a78bfa'],
       ['AUDIO', function () { ssAudio(); }, '#fbbf24'],
+      ['MIDI', function () { ssMidi(); }, '#fbbf24'],
+      ['GHÉP MP3', function () { ssMerge(); }, '#fbbf24'],
+      ['TÊN BÀI', function () { ssTitle(); }, '#c4b5fd'],
       ['LOG', function () { ssLog(30); }, '#34d399'],
       ['COPY ALL', function () { ssCopy(); }, '#34d399'],
       ['HELP', function () { ssHelp(); }, '#e5e5f0'],
@@ -737,20 +1106,24 @@
     var note = mkEl('div', { color: '#6b7280', marginTop: '5px', fontSize: '10px' }, 'Chỉ lưu phần free hiển thị (30s / trial 14 ngày: 2 phút). Không mở khóa nội dung trả phí.');
     P.appendChild(head);
     P.appendChild(cnt);
+    P.appendChild(ttl);
     P.appendChild(btns);
     P.appendChild(status);
     P.appendChild(note);
     (document.body || document.documentElement).appendChild(P);
     var upd = function () {
       try {
-        if (!document.getElementById('ss-panel')) return;
-        cnt.textContent = 'API: ' + state.calls.filter(function (c) { return c.api; }).length +
-          ' | req: ' + state.calls.length +
+        if (!document.getElementById('ss-panel')) { stopPanelTimer(); return; }
+        if (document.hidden) return;             // tab ẩn thì không cần cập nhật
+        var nApi = 0;
+        for (var i = 0; i < state.calls.length; i++) if (state.calls[i].api) nApi++;
+        cnt.textContent = 'API: ' + nApi + ' | req: ' + state.calls.length +
           ' | blob: ' + Object.keys(state.blobs).length;
+        ttl.textContent = '♪ ' + fileSafe(getTitle());
       } catch (e) {}
     };
     upd();
-    try { window.setInterval(upd, 1200); } catch (e) {}
+    try { panelTimer = window.setInterval(upd, 2500); } catch (e) {}
     return P;
   }
 
@@ -764,7 +1137,10 @@
       console.log('3. ssScan()     → xem trang có gì: canvas/svg (sheet), audio, iframe, blob.');
       console.log('   ssSheet()    → chụp các sheet đang hiển thị thành PNG (mỗi canvas/svg 1 file).');
       console.log('   ssSheet(true)→ ghép tất cả thành 1 PNG dài duy nhất.');
-      console.log('   ssAudio()    → tải audio/preview mà trang đang có (nếu có file thật).');
+      console.log('   ssAudio()    → tải audio/preview mà trang đang có (nếu có file thật), tên file = tên bài.');
+      console.log('   ssMidi()     → chỉ lấy file .mid mà trang đã tự tải về trình duyệt (không mở khóa gói trả phí).');
+      console.log('   ssMerge()    → ghép các đoạn .mp3 đã bắt được thành 1 file (sắp theo số trong tên file).');
+      console.log('   ssTitle()    → xem tên bài đang dùng đặt tên file | ssTitle("Tên bài") đặt tay | ssTitle("") đoán lại.');
       console.log('   ssLog()      → xem các request API đã bắt (giữa quá trình transcribe).');
       console.log('   ssCopy()     → copy toàn bộ log API (dán cho bot/mình xem nếu cần).');
       console.log('   ssPanel()    → ẩn/hiện panel góc dưới phải (có nút bấm sẵn).');
@@ -781,21 +1157,27 @@
   function banner() {
     console.log(TAG + ' ═══ SS HELPER v' + V + ' — Songscription Helper ═══', CSS);
     console.log(TAG + ' Đã bắt fetch + XHR từ BÂY GIỜ. Dán TRƯỚC khi upload để không bỏ sót.', CSS);
-    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssLog() | ssCopy() | ssPanel()', CSS);
+    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog() | ssCopy() | ssPanel()', CSS);
     if (state.restored) {
       console.log(TAG + ' Phục hồi ' + state.restored + ' log API từ lần dán trước (localStorage).', CSS);
     }
   }
 
   loadLog();
+  loadTitle();
   hookFetch();
   hookXHR();
+  hookUploads();
+  try { window.addEventListener('pagehide', function () { try { persistLog(); } catch (e) {} }); } catch (e) {}
 
   var api = {
     version: V,
     scan: ssScan,
     sheet: ssSheet,
     audio: ssAudio,
+    midi: ssMidi,
+    merge: ssMerge,
+    title: ssTitle,
     all: ssAll,
     log: ssLog,
     copy: ssCopy,
@@ -817,6 +1199,16 @@
       absUrl: absUrl,
       looksApiUrl: looksApiUrl,
       stitchLayout: stitchLayout,
+      cleanTitle: cleanTitle,
+      fileSafe: fileSafe,
+      stripSiteName: stripSiteName,
+      uniqName: uniqName,
+      naturalCmp: naturalCmp,
+      mergeMp3Parts: mergeMp3Parts,
+      findTitleIn: findTitleIn,
+      scanTitleText: scanTitleText,
+      getTitle: getTitle,
+      setHint: setHint,
       isSheetCanvas: isSheetCanvas,
       svgSize: svgSize,
       persistLog: persistLog,
@@ -834,6 +1226,9 @@
   window.ssScan = ssScan;
   window.ssSheet = ssSheet;
   window.ssAudio = ssAudio;
+  window.ssMidi = ssMidi;
+  window.ssMerge = ssMerge;
+  window.ssTitle = ssTitle;
   window.ssAll = ssAll;
   window.ssLog = ssLog;
   window.ssCopy = ssCopy;
