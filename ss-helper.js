@@ -1,5 +1,5 @@
 /* ============================================================
- * SS HELPER v1.2 — Songscription Helper (console tool)
+ * SS HELPER v1.3 — Songscription Helper (console tool)
  * ------------------------------------------------------------
  * Dán vào DevTools Console trên trang songscription.ai
  * TRƯỚC khi upload / bấm transcribe.
@@ -10,21 +10,24 @@
  * của gói Plus/Pro) — hàng trả phí thì không lấy.
  *
  * Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true)
- *       ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog()
- *       ssCopy() | ssClear() | ssPanel() | ssBubble()
+ *       ssAudio() | ssMidi() | ssRender() | ssMerge() | ssTitle()
+ *       ssLog() | ssCopy() | ssClear() | ssPanel() | ssBubble()
  *
  * v1.1: tên file = tên bài hát (giữ chữ có dấu), ssMerge() ghép
  *       các đoạn MP3, giảm lag (không rò interval, không clone stream).
  * v1.2: panel nhỏ gọn (176px), kéo để di chuyển, vuốt ngang / kéo ra mép
  *       màn hình (hoặc nút –) để thu thành bong bóng tròn; chạm bong bóng
  *       để mở lại. Nhớ vị trí + trạng thái giữa các lần dán.
+ * v1.3: AUDIO chỉ lấy audio thật (không còn ra .mid); trang chỉ có MIDI thì
+ *       tự chuyển MIDI → MP3 (ssRender, synth piano trong trình duyệt, tên =
+ *       tên bài). Không nạp được bộ mã hóa MP3 thì xuất WAV.
  * ============================================================ */
 (function () {
   'use strict';
 
   var TAG = '%c[SS]';
   var CSS = 'color:#fff;background:#6d28d9;padding:1px 5px;border-radius:3px;font-weight:bold';
-  var V = '1.2';
+  var V = '1.3';
   var LS_LOG = '__SS_LOG_V1__';
   var LS_TITLE = '__SS_TITLE_V1__';
 
@@ -234,6 +237,136 @@
       if (e > s) parts.push(u8.subarray(s, e));
     }
     return parts;
+  }
+
+  /* ---- MIDI → nốt nhạc (parser SMF 0/1, có tempo + pedal) ---- */
+
+  function readVlq(u8, p) {
+    var v = 0, c, i = 0;
+    do {
+      if (p >= u8.length) return null;
+      c = u8[p++];
+      v = v * 128 + (c & 0x7f);
+      i++;
+    } while ((c & 0x80) && i < 4);
+    return { v: v, p: p };
+  }
+
+  // buf: ArrayBuffer của file .mid → { ppq, notes:[{t0,t1,n,v,ch}] (giây), dur, tracks }
+  function parseMidi(buf) {
+    var u8 = new Uint8Array(buf), i, idx = -1;
+    for (i = 0; i + 14 <= u8.length && i < 4096; i++) {
+      if (u8[i] === 0x4d && u8[i + 1] === 0x54 && u8[i + 2] === 0x68 && u8[i + 3] === 0x64) { idx = i; break; }
+    }
+    if (idx < 0) throw new Error('không phải file MIDI (thiếu MThd)');
+    var u16 = function (q) { return (u8[q] << 8) | u8[q + 1]; };
+    var u32 = function (q) { return (u8[q] * 16777216) + (u8[q + 1] << 16) + (u8[q + 2] << 8) + u8[q + 3]; };
+    var hdr = u32(idx + 4), ntrk = u16(idx + 10), div = u16(idx + 12);
+    var ppq = 0, smpte = 0;
+    if (div & 0x8000) smpte = (256 - ((div >> 8) & 0xff)) * (div & 0xff);   // ticks / giây
+    else ppq = div || 480;
+    if (!smpte && !ppq) ppq = 480;
+    var p = idx + 8 + Math.max(6, hdr), evs = [], seq = 0, t;
+    for (t = 0; t < ntrk && p + 8 <= u8.length; t++) {
+      var tag = String.fromCharCode(u8[p], u8[p + 1], u8[p + 2], u8[p + 3]);
+      var len = u32(p + 4), q = p + 8, end = Math.min(u8.length, q + len);
+      p = q + len;
+      if (tag !== 'MTrk') continue;
+      var tick = 0, run = 0;
+      while (q < end) {
+        var d = readVlq(u8, q);
+        if (!d) break;
+        tick += d.v; q = d.p;
+        if (q >= end) break;
+        var st = u8[q];
+        if (st & 0x80) { q++; run = st < 0xf0 ? st : 0; }
+        else { st = run; if (!st) break; }          // running status
+        if (st === 0xff) {                           // meta
+          var type = u8[q++], l = readVlq(u8, q);
+          if (!l) break;
+          q = l.p;
+          if (type === 0x51 && l.v === 3) evs.push({ tick: tick, ty: 't', tempo: (u8[q] << 16) | (u8[q + 1] << 8) | u8[q + 2], s: seq++ });
+          q += l.v;
+          if (type === 0x2f) break;
+          continue;
+        }
+        if (st === 0xf0 || st === 0xf7) {            // sysex
+          var l2 = readVlq(u8, q);
+          if (!l2) break;
+          q = l2.p + l2.v;
+          continue;
+        }
+        var hi = st & 0xf0, ch = st & 0x0f;
+        if (hi === 0xc0 || hi === 0xd0) { q += 1; continue; }
+        if (q + 2 > end) break;
+        var d1 = u8[q++], d2 = u8[q++];
+        if (hi === 0x90 && d2 > 0) evs.push({ tick: tick, ty: 'on', ch: ch, n: d1, v: d2, s: seq++ });
+        else if (hi === 0x80 || hi === 0x90) evs.push({ tick: tick, ty: 'off', ch: ch, n: d1, s: seq++ });
+        else if (hi === 0xb0 && d1 === 64) evs.push({ tick: tick, ty: 'ped', ch: ch, on: d2 >= 64, s: seq++ });
+      }
+    }
+    evs.sort(function (a, b) { return (a.tick - b.tick) || (a.s - b.s); });
+    // tick → giây theo bản đồ tempo
+    var sec = 0, lastTick = 0, spt = smpte ? 1 / smpte : 500000 / 1e6 / ppq, k;
+    for (k = 0; k < evs.length; k++) {
+      sec += (evs[k].tick - lastTick) * spt;
+      lastTick = evs[k].tick;
+      evs[k].time = sec;
+      if (evs[k].ty === 't' && !smpte && evs[k].tempo > 0) spt = evs[k].tempo / 1e6 / ppq;
+    }
+    var notes = [], active = {}, ped = {}, held = {}, e, key, arr, nt, endT = 0;
+    for (k = 0; k < evs.length; k++) {
+      e = evs[k];
+      if (e.time > endT) endT = e.time;
+      if (e.ty === 'on') {
+        if (e.ch === 9) continue;                    // kênh trống: bỏ
+        nt = { t0: e.time, t1: null, n: e.n, v: e.v, ch: e.ch };
+        key = e.ch * 128 + e.n;
+        (active[key] = active[key] || []).push(nt);
+        notes.push(nt);
+      } else if (e.ty === 'off') {
+        key = e.ch * 128 + e.n;
+        arr = active[key];
+        if (arr && arr.length) {
+          nt = arr.shift();
+          if (ped[e.ch]) (held[e.ch] = held[e.ch] || []).push(nt); else nt.t1 = e.time;
+        }
+      } else if (e.ty === 'ped') {
+        if (e.on) ped[e.ch] = true;
+        else {
+          ped[e.ch] = false;
+          (held[e.ch] || []).forEach(function (h) { h.t1 = e.time; });
+          held[e.ch] = [];
+        }
+      }
+    }
+    var dur = 0;
+    notes.forEach(function (n) { if (n.t1 == null) n.t1 = Math.max(endT, n.t0 + 0.25); if (n.t1 > dur) dur = n.t1; });
+    return { ppq: ppq, notes: notes, dur: dur, tracks: ntrk };
+  }
+
+  // Float32 (-1..1) → Int16, tự chuẩn hóa đỉnh ~0.92 để không vỡ tiếng
+  function floatToInt16(f32) {
+    var peak = 0, i, a;
+    for (i = 0; i < f32.length; i++) { a = f32[i] < 0 ? -f32[i] : f32[i]; if (a > peak) peak = a; }
+    var k = peak > 0.0005 ? 0.92 / peak : 1;
+    var out = new Int16Array(f32.length), v;
+    for (i = 0; i < f32.length; i++) {
+      v = f32[i] * k;
+      out[i] = v <= -1 ? -32768 : v >= 1 ? 32767 : Math.round(v * 32767);
+    }
+    return out;
+  }
+
+  // Int16 mono → các mảnh byte của file WAV (header 44 byte + dữ liệu)
+  function wavParts(int16, sr) {
+    var n = int16.length * 2, h = new ArrayBuffer(44), dv = new DataView(h);
+    var w = function (o, s) { for (var i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVE'); w(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    w(36, 'data'); dv.setUint32(40, n, true);
+    return [new Uint8Array(h), new Uint8Array(int16.buffer, int16.byteOffset, n)];
   }
 
   /* ============ STATE ============ */
@@ -858,7 +991,7 @@
     return files;
   }
 
-  async function ssAudio(keep, label) {
+  async function downloadMedia(keep, label, quiet) {
     label = label || 'audio';
     var g = await gatherMedia(keep || null);
     if (!g.total) {
@@ -866,7 +999,7 @@
       return { ok: false, files: [], failed: [], reason: 'no-media' };
     }
     if (!g.items.length) {
-      logBox('Không có file ' + label + ' nào trong số ' + g.total + ' media trang đã tải' + (g.failed.length ? ' (' + g.failed.length + ' lỗi)' : '') + '.', '#f87171');
+      if (!quiet) logBox('Không có file ' + label + ' nào trong số ' + g.total + ' media trang đã tải' + (g.failed.length ? ' (' + g.failed.length + ' lỗi)' : '') + '.', '#f87171');
       return { ok: false, files: [], failed: g.failed, reason: 'none-matched' };
     }
     var base = fileSafe(getTitle());
@@ -882,7 +1015,153 @@
 
   // Chỉ file .mid mà TRANG ĐÃ TỰ TẢI về trình duyệt. Không gọi API xuất MIDI, không mở khóa gói trả phí.
   function ssMidi() {
-    return ssAudio(function (ext) { return ext === '.mid'; }, 'MIDI');
+    return downloadMedia(function (ext) { return ext === '.mid'; }, 'MIDI');
+  }
+
+  /* ---- MIDI → MP3: synth piano trong trình duyệt (OfflineAudioContext) + lamejs ---- */
+
+  var SR = 44100;
+  var MAX_SEC = 480;       // tối đa 8 phút / bài để khỏi tốn RAM
+  var LAME_URLS = [
+    'https://cdn.jsdelivr.net/npm/lamejs@1.2.0/lame.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.0/lame.min.js',
+    'https://unpkg.com/lamejs@1.2.0/lame.min.js'
+  ];
+  var rendering = false;
+
+  async function renderPcm(notes, dur, sr) {
+    var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error('trình duyệt không có OfflineAudioContext');
+    var total = Math.min(dur + 1.5, MAX_SEC);
+    var ctx = new OAC(1, Math.ceil(total * sr), sr);
+    var comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -20; comp.knee.value = 20; comp.ratio.value = 4;
+    comp.attack.value = 0.003; comp.release.value = 0.2;
+    comp.connect(ctx.destination);
+    var master = ctx.createGain();
+    master.gain.value = 0.5;
+    master.connect(comp);
+    var wave = ctx.createPeriodicWave(new Float32Array(8), new Float32Array([0, 1, 0.5, 0.3, 0.18, 0.1, 0.06, 0.03]));
+    for (var i = 0; i < notes.length; i++) {
+      var n = notes[i];
+      if (n.t0 >= total - 0.05) continue;
+      var t0 = n.t0, t1 = Math.min(Math.max(n.t1, t0 + 0.06), total);
+      var amp = 0.22 * Math.pow(n.v / 127, 1.3);
+      var tau = clampN(1.6 - (n.n - 21) / 88 * 1.3, 0.25, 1.6);   // nốt cao tắt nhanh hơn nốt trầm
+      var osc = ctx.createOscillator(), g = ctx.createGain();
+      osc.setPeriodicWave(wave);
+      osc.frequency.value = 440 * Math.pow(2, (n.n - 69) / 12);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(amp, t0 + 0.006);
+      g.gain.setTargetAtTime(0, t0 + 0.006, tau);
+      g.gain.setValueAtTime(amp * Math.exp(-(t1 - t0 - 0.006) / tau), t1);   // nhả phím
+      g.gain.setTargetAtTime(0, t1, 0.07);
+      osc.connect(g); g.connect(master);
+      osc.start(t0);
+      osc.stop(Math.min(total, t1 + 0.5));
+      if (i % 600 === 599) await sleep(0);       // nhường luồng chính, tránh đơ trang
+    }
+    var p = ctx.startRendering(), buf;
+    if (p && typeof p.then === 'function') buf = await p;
+    else buf = await new Promise(function (res) { ctx.oncomplete = function (e) { res(e.renderedBuffer); }; });
+    return buf.getChannelData(0);
+  }
+
+  function loadScriptOnce(url, ms) {
+    return new Promise(function (resolve) {
+      var done = false, s = document.createElement('script'), tm;
+      var fin = function (v) { if (done) return; done = true; try { clearTimeout(tm); } catch (e) {} resolve(v); };
+      s.src = url; s.async = true;
+      s.onload = function () { fin(true); };
+      s.onerror = function () { fin(false); };
+      tm = setTimeout(function () { fin(false); }, ms || 5000);
+      try { (document.head || document.documentElement).appendChild(s); } catch (e) { fin(false); }
+    });
+  }
+
+  // Nạp lamejs (bộ mã hóa MP3) từ CDN, thử lần lượt; trang chặn script ngoài thì trả null → dùng WAV
+  async function loadLame() {
+    if (window.lamejs && window.lamejs.Mp3Encoder) return window.lamejs;
+    for (var i = 0; i < LAME_URLS.length; i++) {
+      if (await loadScriptOnce(LAME_URLS[i], 5000) && window.lamejs && window.lamejs.Mp3Encoder) return window.lamejs;
+    }
+    return null;
+  }
+
+  async function encodeMp3(lame, pcm16, sr) {
+    var enc = new lame.Mp3Encoder(1, sr, 128), parts = [], N = 1152, i, k = 0, b;
+    for (i = 0; i < pcm16.length; i += N) {
+      b = enc.encodeBuffer(pcm16.subarray(i, i + N));
+      if (b && b.length) parts.push(new Uint8Array(b));      // sao chép: lamejs dùng lại buffer nội bộ
+      if (++k % 40 === 0) await sleep(0);
+    }
+    b = enc.flush();
+    if (b && b.length) parts.push(new Uint8Array(b));
+    return new Blob(parts, { type: 'audio/mpeg' });
+  }
+
+  // Chuyển file .mid mà trang đã tải thành MP3 (tên = tên bài). opts.wav=true → xuất WAV, bỏ qua bước nạp lamejs.
+  async function ssRender(opts) {
+    opts = opts || {};
+    if (rendering) { logBox('Đang chuyển MIDI, chờ xong đã…', '#fbbf24'); return { ok: false, files: [], reason: 'busy' }; }
+    var g = await gatherMedia(function (ext) { return ext === '.mid'; });
+    if (!g.items.length) {
+      logBox('Không thấy file MIDI nào trong những gì trang đã tải. Phát thử bài trên trang rồi bấm lại (ssScan() xem trang có media gì).', '#f87171');
+      return { ok: false, files: [], failed: g.failed, reason: 'no-midi' };
+    }
+    rendering = true;
+    var files = [], failed = g.failed.slice(), lame = null, triedLame = false, wavUsed = false;
+    try {
+      var items = g.items.slice().sort(function (a, b) {
+        var pa = '', pb = '';
+        try { pa = new URL(a.url).pathname; pb = new URL(b.url).pathname; } catch (e) {}
+        return naturalCmp(pa, pb);
+      });
+      var base = fileSafe(getTitle()), used = {};
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i], tag = items.length > 1 ? ' (' + (i + 1) + '/' + items.length + ')' : '';
+        try {
+          var song = parseMidi(await it.blob.arrayBuffer());
+          if (!song.notes.length) throw new Error('MIDI không có nốt nào');
+          logBox('Đang tạo âm thanh' + tag + ': ' + song.notes.length + ' nốt, ' + Math.round(song.dur) + 's…', '#60a5fa');
+          await sleep(40);                          // cho trang kịp vẽ trước khi xử lý nặng
+          var pcm = floatToInt16(await renderPcm(song.notes, song.dur, SR));
+          var blob = null, ext = '.wav';
+          if (!opts.wav) {
+            if (!triedLame) { logBox('Nạp bộ mã hóa MP3…', '#60a5fa'); lame = await loadLame(); triedLame = true; }
+            if (lame) {
+              try {
+                logBox('Mã hóa MP3' + tag + '…', '#60a5fa');
+                blob = await encodeMp3(lame, pcm, SR);
+                if (blob && blob.size) ext = '.mp3'; else blob = null;
+              } catch (e) { blob = null; }
+            }
+          }
+          if (!blob) { blob = new Blob(wavParts(pcm, SR), { type: 'audio/wav' }); ext = '.wav'; wavUsed = true; }
+          var nm = uniqName(used, base, ext, items.length > 1);
+          if (dlBlob(nm, blob)) files.push(nm);
+          await sleep(400);
+        } catch (e) {
+          failed.push({ url: trimUrl(it.url, 100), err: String(e && e.message || e).slice(0, 120) });
+        }
+      }
+    } finally { rendering = false; }
+    if (!files.length) {
+      logBox('Chuyển MIDI thất bại' + (failed.length ? ': ' + failed[failed.length - 1].err : '') + '.', '#f87171');
+    } else if (wavUsed) {
+      logBox('Đã tạo ' + files.join(', ') + ' (WAV: ' + (opts.wav ? 'bạn chọn WAV' : 'không nạp được bộ mã hóa MP3, trang có thể chặn script ngoài') + '). Đổi WAV → MP3 bằng ffmpeg hoặc web converter nếu cần.', '#fbbf24');
+    } else {
+      logBox('Đã chuyển MIDI → ' + files.join(', ') + ' (âm piano tổng hợp)', '#34d399');
+    }
+    return { ok: files.length > 0, files: files, failed: failed };
+  }
+
+  // AUDIO: chỉ audio/video THẬT mà trang đã tải (không lấy .mid). Trang không có audio thật mà có MIDI → tự chuyển MIDI → MP3.
+  async function ssAudio() {
+    var r = await downloadMedia(function (ext) { return ext !== '.mid'; }, 'audio', true);
+    if (r.ok || r.reason !== 'none-matched') return r;
+    logBox('Trang không có file audio thật → chuyển MIDI của trang sang MP3…', '#60a5fa');
+    return ssRender();
   }
 
   // Ghép các đoạn .mp3 trang đã tải thành 1 file: sắp theo số trong tên (part2 < part10), bỏ tag ID3 ở đoạn sau
@@ -1152,8 +1431,9 @@
       ['SCAN', ssScan, '#60a5fa', 'Quét trang: canvas/svg, audio, blob'],
       ['SHEET', function () { ssSheet(false); }, '#a78bfa', 'Lưu từng sheet thành PNG'],
       ['ẢNH DÀI', function () { ssSheet(true); }, '#a78bfa', 'Ghép tất cả sheet thành 1 PNG dài'],
-      ['AUDIO', function () { ssAudio(); }, '#fbbf24', 'Tải audio trang đã tải (tên = tên bài)'],
-      ['MIDI', function () { ssMidi(); }, '#fbbf24', 'Tải file .mid trang đã tải (tên = tên bài)'],
+      ['AUDIO', function () { ssAudio(); }, '#fbbf24', 'Tải audio thật của trang; không có thì tự chuyển MIDI → MP3'],
+      ['MIDI', function () { ssMidi(); }, '#fbbf24', 'Tải file .mid thô trang đã tải (tên = tên bài)'],
+      ['MID→MP3', function () { ssRender(); }, '#fbbf24', 'Chuyển file .mid của trang thành MP3 (âm piano tổng hợp)'],
       ['GHÉP MP3', function () { ssMerge(); }, '#fbbf24', 'Ghép các đoạn MP3 thành 1 file'],
       ['TÊN', function () { ssTitle(); }, '#c4b5fd', 'Xem nguồn tên bài hát đang dùng'],
       ['LOG', function () { ssLog(30); }, '#34d399', 'In log request ra console'],
@@ -1362,7 +1642,8 @@
       console.log('3. ssScan()     → xem trang có gì: canvas/svg (sheet), audio, iframe, blob.');
       console.log('   ssSheet()    → chụp các sheet đang hiển thị thành PNG (mỗi canvas/svg 1 file).');
       console.log('   ssSheet(true)→ ghép tất cả thành 1 PNG dài duy nhất.');
-      console.log('   ssAudio()    → tải audio/preview mà trang đang có (nếu có file thật), tên file = tên bài.');
+      console.log('   ssAudio()    → tải audio/preview THẬT mà trang đang có (không lấy .mid), tên file = tên bài. Trang chỉ có MIDI → tự chuyển MIDI → MP3.');
+      console.log('   ssRender()   → chuyển file .mid trang đã tải thành MP3 (synth piano tổng hợp, tên = tên bài). ssRender({wav:true}) → xuất WAV. Cần nạp lamejs từ CDN; trang chặn thì ra WAV.');
       console.log('   ssMidi()     → chỉ lấy file .mid mà trang đã tự tải về trình duyệt (không mở khóa gói trả phí).');
       console.log('   ssMerge()    → ghép các đoạn .mp3 đã bắt được thành 1 file (sắp theo số trong tên file).');
       console.log('   ssTitle()    → xem tên bài đang dùng đặt tên file | ssTitle("Tên bài") đặt tay | ssTitle("") đoán lại.');
@@ -1383,7 +1664,7 @@
   function banner() {
     console.log(TAG + ' ═══ SS HELPER v' + V + ' — Songscription Helper ═══', CSS);
     console.log(TAG + ' Đã bắt fetch + XHR từ BÂY GIỜ. Dán TRƯỚC khi upload để không bỏ sót.', CSS);
-    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog() | ssCopy() | ssPanel() | ssBubble()', CSS);
+    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssMidi() | ssRender() | ssMerge() | ssTitle() | ssLog() | ssCopy() | ssPanel() | ssBubble()', CSS);
     if (state.restored) {
       console.log(TAG + ' Phục hồi ' + state.restored + ' log API từ lần dán trước (localStorage).', CSS);
     }
@@ -1403,6 +1684,7 @@
     sheet: ssSheet,
     audio: ssAudio,
     midi: ssMidi,
+    render: ssRender,
     merge: ssMerge,
     title: ssTitle,
     all: ssAll,
@@ -1428,6 +1710,10 @@
       looksApiUrl: looksApiUrl,
       stitchLayout: stitchLayout,
       uiState: uiState,
+      parseMidi: parseMidi,
+      floatToInt16: floatToInt16,
+      wavParts: wavParts,
+      renderPcm: renderPcm,
       swipeSide: swipeSide,
       nearestSide: nearestSide,
       cleanTitle: cleanTitle,
@@ -1458,6 +1744,7 @@
   window.ssSheet = ssSheet;
   window.ssAudio = ssAudio;
   window.ssMidi = ssMidi;
+  window.ssRender = ssRender;
   window.ssMerge = ssMerge;
   window.ssTitle = ssTitle;
   window.ssAll = ssAll;
