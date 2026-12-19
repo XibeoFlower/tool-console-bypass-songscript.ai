@@ -1,5 +1,5 @@
 /* ============================================================
- * SS HELPER v1.1 — Songscription Helper (console tool)
+ * SS HELPER v1.2 — Songscription Helper (console tool)
  * ------------------------------------------------------------
  * Dán vào DevTools Console trên trang songscription.ai
  * TRƯỚC khi upload / bấm transcribe.
@@ -11,24 +11,27 @@
  *
  * Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true)
  *       ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog()
- *       ssCopy() | ssClear() | ssPanel()
+ *       ssCopy() | ssClear() | ssPanel() | ssBubble()
  *
  * v1.1: tên file = tên bài hát (giữ chữ có dấu), ssMerge() ghép
  *       các đoạn MP3, giảm lag (không rò interval, không clone stream).
+ * v1.2: panel nhỏ gọn (176px), kéo để di chuyển, vuốt ngang / kéo ra mép
+ *       màn hình (hoặc nút –) để thu thành bong bóng tròn; chạm bong bóng
+ *       để mở lại. Nhớ vị trí + trạng thái giữa các lần dán.
  * ============================================================ */
 (function () {
   'use strict';
 
   var TAG = '%c[SS]';
   var CSS = 'color:#fff;background:#6d28d9;padding:1px 5px;border-radius:3px;font-weight:bold';
-  var V = '1.1';
+  var V = '1.2';
   var LS_LOG = '__SS_LOG_V1__';
   var LS_TITLE = '__SS_TITLE_V1__';
 
   if (window.__SS_HELPER__) {
     console.log(TAG + ' Tool da co san (v' + window.__SS_HELPER__.version + '). Go ssHelp() de xem huong dan.', CSS);
-    if (window.__SS_HELPER__.version !== '1.1') {
-      console.log(TAG + ' Dang chay ban cu v' + window.__SS_HELPER__.version + ' → reload trang (F5) roi dan lai file moi de nap v1.1.', CSS);
+    if (window.__SS_HELPER__.version !== V) {
+      console.log(TAG + ' Dang chay ban cu v' + window.__SS_HELPER__.version + ' → reload trang (F5) roi dan lai file moi de nap v' + V + '.', CSS);
     }
     try { window.__SS_HELPER__.panel(true); } catch (e) {}
     return;
@@ -1030,14 +1033,25 @@
     return el;
   }
 
+  var UI_KEY = '__SS_UI_V1__';
+  var PW = 176;            // bề rộng panel (px)
+  var PH_FALLBACK = 170;   // chiều cao ước lượng khi chưa đo được
+  var BUB = 40;            // đường kính bong bóng
+  var EDGE = 6;            // chừa mép màn hình
+  var panelApi = null;
+  var panelCleanup = null;
+  var uiState = { bubble: false, px: null, py: null, bx: null, by: null };
+
   function logBox(msg, color) {
     console.log(TAG + ' ' + msg, CSS);
     try {
       var st = document.getElementById('ss-panel-status');
       if (st) {
-        st.textContent = msg.length > 90 ? msg.slice(0, 90) + '…' : msg;
+        st.textContent = msg.length > 58 ? msg.slice(0, 58) + '…' : msg;
+        st.title = msg;
         st.style.color = color || '#e5e5f0';
       }
+      if (panelApi) panelApi.flash(color || '#e5e5f0');   // bong bóng đổi màu viền khi có tin mới
     } catch (e) {}
   }
 
@@ -1045,32 +1059,86 @@
     if (panelTimer) { try { clearInterval(panelTimer); } catch (e) {} panelTimer = null; }
   }
 
-  // panel() = bật/tắt · panel(true) = chỉ đảm bảo đang hiện
+  function teardownPanel() {
+    stopPanelTimer();
+    if (panelCleanup) { try { panelCleanup(); } catch (e) {} panelCleanup = null; }
+    panelApi = null;
+    var old = document.getElementById('ss-panel');
+    if (old) { try { old.remove(); } catch (e) {} }
+  }
+
+  function vpW() { return window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1024; }
+  function vpH() { return window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 768; }
+  function clampN(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function nearestSide(x, w, vw) { return (x + w / 2) < vw / 2 ? 'left' : 'right'; }
+
+  // Thả tay: vuốt ngang nhanh, hoặc kéo panel lòi quá ~1/3 ra ngoài mép → trả 'left' | 'right' (thu nhỏ), ngược lại null
+  function swipeSide(dx, dy, vx, left, width, vw) {
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(vx) > 0.5 && Math.abs(dx) > 40) return vx < 0 ? 'left' : 'right';
+    if (left < -width * 0.35) return 'left';
+    if (left + width > vw + width * 0.35) return 'right';
+    return null;
+  }
+
+  function loadUi() {
+    try {
+      var o = JSON.parse(lsGet(UI_KEY) || 'null');
+      if (!o || typeof o !== 'object') return;
+      ['px', 'py', 'bx', 'by'].forEach(function (k) {
+        if (typeof o[k] === 'number' && isFinite(o[k])) uiState[k] = o[k];
+      });
+      uiState.bubble = !!o.bubble;
+    } catch (e) {}
+  }
+
+  function saveUi() { lsSet(UI_KEY, JSON.stringify(uiState)); }
+
+  // panel() = bật/tắt hẳn · panel(true) = chỉ đảm bảo đang hiện
   function panel(force) {
     var old = document.getElementById('ss-panel');
     if (old) {
       if (force) return old;
-      old.remove();
-      stopPanelTimer();
+      teardownPanel();
       return null;
     }
-    stopPanelTimer();
+    teardownPanel();
+
+    var MONO = '11px/1.35 ui-monospace,Menlo,Consolas,monospace';
     var P = mkEl('div', {
-      position: 'fixed', right: '14px', bottom: '14px', zIndex: 2147483647,
-      background: '#0d0d1a', color: '#e5e5f0', border: '1px solid #7c3aed',
-      borderRadius: '10px', padding: '10px', font: '12px/1.5 ui-monospace,Menlo,Consolas,monospace',
-      width: '230px', boxShadow: '0 4px 18px rgba(0,0,0,.5)'
+      position: 'fixed', left: '0px', top: '0px', zIndex: 2147483647,
+      font: MONO, color: '#e5e5f0', transition: 'none'   // chỉ bật hiệu ứng trượt sau khi người dùng thả tay (tránh trượt từ góc trên-trái lần đầu)
     });
     P.id = 'ss-panel';
-    var head = mkEl('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' });
-    var title = mkEl('b', { color: '#c4b5fd' }, 'SS HELPER v' + V);
-    var close = mkEl('span', { cursor: 'pointer', color: '#8888aa', padding: '0 4px' }, '✕');
-    close.addEventListener('click', function () { try { P.remove(); } catch (e) {} stopPanelTimer(); });
+
+    /* --- panel gọn --- */
+    var box = mkEl('div', {
+      width: PW + 'px', boxSizing: 'border-box', background: 'rgba(13,13,26,.96)',
+      border: '1px solid #7c3aed', borderRadius: '10px', padding: '4px 6px 6px',
+      boxShadow: '0 3px 12px rgba(0,0,0,.45)'
+    });
+    box.id = 'ss-box';
+    var head = mkEl('div', {
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '3px',
+      cursor: 'grab', touchAction: 'none', userSelect: 'none', webkitUserSelect: 'none'
+    });
+    head.id = 'ss-head';
+    head.title = 'Kéo để di chuyển · vuốt ngang / kéo ra mép màn hình để thu thành bong bóng';
+    var title = mkEl('b', { color: '#c4b5fd', fontSize: '11px' }, 'SS v' + V);
+    var hb = mkEl('span', {});
+    var hbStyle = { cursor: 'pointer', color: '#a1a1c0', padding: '0 6px', fontSize: '15px', lineHeight: '16px', display: 'inline-block' };
+    var minB = mkEl('span', hbStyle, '–');
+    minB.title = 'Thu nhỏ thành bong bóng';
+    var closeB = mkEl('span', hbStyle, '✕');
+    closeB.title = 'Đóng hẳn (gõ ssPanel() để hiện lại)';
+    minB.__ssBtn = true; closeB.__ssBtn = true;
+    hb.appendChild(minB);
+    hb.appendChild(closeB);
     head.appendChild(title);
-    head.appendChild(close);
-    var cnt = mkEl('div', { color: '#9ca3af', marginBottom: '2px', whiteSpace: 'nowrap' }, '...');
+    head.appendChild(hb);
+
+    var cnt = mkEl('div', { color: '#9ca3af', fontSize: '10px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }, '...');
     cnt.id = 'ss-panel-cnt';
-    var ttl = mkEl('div', { color: '#c4b5fd', marginBottom: '6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: 'pointer' }, '');
+    var ttl = mkEl('div', { color: '#c4b5fd', margin: '1px 0 4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: 'pointer' }, '');
     ttl.title = 'Bấm để đổi tên bài hát dùng cho tên file';
     ttl.addEventListener('click', function () {
       try {
@@ -1078,53 +1146,210 @@
         if (v !== null) ssTitle(String(v).trim());
       } catch (e) {}
     });
-    var status = mkEl('div', { color: '#9ca3af', marginTop: '6px', maxHeight: '48px', overflow: 'hidden' }, 'Sẵn sàng.');
-    status.id = 'ss-panel-status';
-    var btns = mkEl('div', {});
+
+    var btns = mkEl('div', { display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: '3px' });
     var defs = [
-      ['SCAN', ssScan, '#60a5fa'],
-      ['SHEET PNG', function () { ssSheet(false); }, '#a78bfa'],
-      ['GHÉP 1 ẢNH', function () { ssSheet(true); }, '#a78bfa'],
-      ['AUDIO', function () { ssAudio(); }, '#fbbf24'],
-      ['MIDI', function () { ssMidi(); }, '#fbbf24'],
-      ['GHÉP MP3', function () { ssMerge(); }, '#fbbf24'],
-      ['TÊN BÀI', function () { ssTitle(); }, '#c4b5fd'],
-      ['LOG', function () { ssLog(30); }, '#34d399'],
-      ['COPY ALL', function () { ssCopy(); }, '#34d399'],
-      ['HELP', function () { ssHelp(); }, '#e5e5f0'],
-      ['XÓA', function () { ssClear(); }, '#f87171']
+      ['SCAN', ssScan, '#60a5fa', 'Quét trang: canvas/svg, audio, blob'],
+      ['SHEET', function () { ssSheet(false); }, '#a78bfa', 'Lưu từng sheet thành PNG'],
+      ['ẢNH DÀI', function () { ssSheet(true); }, '#a78bfa', 'Ghép tất cả sheet thành 1 PNG dài'],
+      ['AUDIO', function () { ssAudio(); }, '#fbbf24', 'Tải audio trang đã tải (tên = tên bài)'],
+      ['MIDI', function () { ssMidi(); }, '#fbbf24', 'Tải file .mid trang đã tải (tên = tên bài)'],
+      ['GHÉP MP3', function () { ssMerge(); }, '#fbbf24', 'Ghép các đoạn MP3 thành 1 file'],
+      ['TÊN', function () { ssTitle(); }, '#c4b5fd', 'Xem nguồn tên bài hát đang dùng'],
+      ['LOG', function () { ssLog(30); }, '#34d399', 'In log request ra console'],
+      ['COPY', function () { ssCopy(); }, '#34d399', 'Copy log API + danh sách media'],
+      ['HELP', function () { ssHelp(); }, '#e5e5f0', 'Hướng dẫn'],
+      ['XÓA', function () { ssClear(); }, '#f87171', 'Xóa log + blob đã giữ']
     ];
     defs.forEach(function (d) {
       var b = mkEl('span', {
-        display: 'inline-block', padding: '4px 7px', margin: '2px',
-        background: '#1d1d33', border: '1px solid #39395a', borderRadius: '6px',
-        cursor: 'pointer', color: d[2], userSelect: 'none'
+        padding: '3px 0', textAlign: 'center', fontSize: '10px', whiteSpace: 'nowrap', overflow: 'hidden',
+        background: '#1d1d33', border: '1px solid #39395a', borderRadius: '5px',
+        cursor: 'pointer', color: d[2], userSelect: 'none', webkitUserSelect: 'none'
       }, d[0]);
+      b.title = d[3];
       b.addEventListener('click', function () { try { d[1](); } catch (e) { logBox('Lỗi: ' + (e && e.message || e), '#f87171'); } });
       btns.appendChild(b);
     });
-    var note = mkEl('div', { color: '#6b7280', marginTop: '5px', fontSize: '10px' }, 'Chỉ lưu phần free hiển thị (30s / trial 14 ngày: 2 phút). Không mở khóa nội dung trả phí.');
-    P.appendChild(head);
-    P.appendChild(cnt);
-    P.appendChild(ttl);
-    P.appendChild(btns);
-    P.appendChild(status);
-    P.appendChild(note);
+    var status = mkEl('div', { color: '#9ca3af', fontSize: '10px', lineHeight: '13px', marginTop: '4px', maxHeight: '26px', overflow: 'hidden' }, 'Sẵn sàng.');
+    status.id = 'ss-panel-status';
+
+    box.appendChild(head);
+    box.appendChild(cnt);
+    box.appendChild(ttl);
+    box.appendChild(btns);
+    box.appendChild(status);
+
+    /* --- bong bóng tròn --- */
+    var bub = mkEl('div', {
+      width: BUB + 'px', height: BUB + 'px', boxSizing: 'border-box', borderRadius: '50%',
+      background: '#6d28d9', color: '#fff', border: '2px solid #c4b5fd', display: 'none',
+      alignItems: 'center', justifyContent: 'center', font: 'bold 12px/1 ui-monospace,Menlo,Consolas,monospace',
+      cursor: 'pointer', userSelect: 'none', webkitUserSelect: 'none', touchAction: 'none',
+      boxShadow: '0 3px 10px rgba(0,0,0,.5)'
+    }, 'SS');
+    bub.id = 'ss-bub';
+    bub.title = 'Chạm để mở · kéo để di chuyển';
+
+    P.appendChild(box);
+    P.appendChild(bub);
     (document.body || document.documentElement).appendChild(P);
-    var upd = function () {
+
+    /* --- vị trí / chế độ --- */
+    var cur = { x: 0, y: 0, w: PW, h: PH_FALLBACK };
+
+    function size() {
+      var w = 0, h = 0;
+      try { var r = (uiState.bubble ? bub : box).getBoundingClientRect(); w = r.width; h = r.height; } catch (e) {}
+      return { w: w || (uiState.bubble ? BUB : PW), h: h || (uiState.bubble ? BUB : PH_FALLBACK) };
+    }
+
+    // free=true: đang kéo, cho phép lòi ngang ra ngoài mép (để vuốt thu nhỏ)
+    function place(x, y, free) {
+      var s = size(), W = vpW(), H = vpH();
+      if (!free) x = clampN(x, EDGE, Math.max(EDGE, W - s.w - EDGE));
+      y = clampN(y, EDGE, Math.max(EDGE, H - s.h - EDGE));
+      cur.x = x; cur.y = y; cur.w = s.w; cur.h = s.h;
+      P.style.left = Math.round(x) + 'px';
+      P.style.top = Math.round(y) + 'px';
+    }
+
+    function showMode() {
+      var W = vpW(), H = vpH(), s;
+      box.style.display = uiState.bubble ? 'none' : 'block';
+      bub.style.display = uiState.bubble ? 'flex' : 'none';
+      s = size();
+      if (uiState.bubble) {
+        if (uiState.bx == null) uiState.bx = W - BUB - EDGE;
+        if (uiState.by == null) uiState.by = H - BUB - 70;
+        place(uiState.bx, uiState.by);
+        uiState.bx = cur.x; uiState.by = cur.y;
+      } else {
+        if (uiState.px == null) uiState.px = W - s.w - 14;
+        if (uiState.py == null) uiState.py = H - s.h - 14;
+        place(uiState.px, uiState.py);
+        uiState.px = cur.x; uiState.py = cur.y;
+      }
+    }
+
+    function collapse(side) {
+      if (uiState.bubble) return;
+      var W = vpW();
+      side = side || nearestSide(cur.x, cur.w, W);
+      uiState.px = clampN(cur.x, EDGE, Math.max(EDGE, W - cur.w - EDGE));   // nhớ chỗ panel để mở lại
+      uiState.py = cur.y;
+      uiState.bx = side === 'left' ? EDGE : W - BUB - EDGE;
+      uiState.by = cur.y + 6;
+      uiState.bubble = true;
+      showMode();
+      saveUi();
+    }
+
+    function expand() {
+      if (!uiState.bubble) return;
+      var W = vpW(), side = nearestSide(cur.x, BUB, W), by = cur.y;
+      uiState.bubble = false;
+      bub.style.borderColor = '#c4b5fd';
+      uiState.px = EDGE; uiState.py = by;
+      showMode();                                  // hiện panel để đo kích thước thật
+      place(side === 'left' ? EDGE : W - cur.w - EDGE, by);   // panel mở ra dính cùng mép với bong bóng
+      uiState.px = cur.x; uiState.py = cur.y;
+      refresh();
+      saveUi();
+    }
+
+    /* --- kéo / vuốt (pointer events: chuột + cảm ứng) --- */
+    function makeDrag(handle, onEnd) {
+      handle.addEventListener('pointerdown', function (e) {
+        try {
+          if (e.button) return;
+          if (e.target && e.target.__ssBtn) return;
+          var sx = e.clientX, sy = e.clientY, ox = cur.x, oy = cur.y;
+          var lx = sx, ly = sy, moved = false, samples = [{ t: Date.now(), x: sx }];
+          P.style.transition = 'none';
+          var mv = function (ev) {
+            lx = ev.clientX; ly = ev.clientY;
+            if (!moved && Math.abs(lx - sx) + Math.abs(ly - sy) < 6) return;
+            moved = true;
+            if (ev.cancelable) ev.preventDefault();
+            place(ox + (lx - sx), oy + (ly - sy), true);
+            samples.push({ t: Date.now(), x: lx });
+            if (samples.length > 5) samples.shift();
+          };
+          var up = function () {
+            document.removeEventListener('pointermove', mv, true);
+            document.removeEventListener('pointerup', up, true);
+            document.removeEventListener('pointercancel', up, true);
+            P.style.transition = 'left .18s ease, top .18s ease';
+            var a = samples[0], b = samples[samples.length - 1], vx = 0;
+            if (b.t > a.t && Date.now() - b.t < 120) vx = (b.x - a.x) / (b.t - a.t);   // px/ms; dừng tay trước khi thả = 0
+            try { onEnd({ moved: moved, dx: lx - sx, dy: ly - sy, vx: vx }); } catch (er) {}
+          };
+          document.addEventListener('pointermove', mv, true);
+          document.addEventListener('pointerup', up, true);
+          document.addEventListener('pointercancel', up, true);
+        } catch (er) {}
+      });
+    }
+
+    makeDrag(head, function (m) {
+      if (!m.moved) return;
+      var side = swipeSide(m.dx, m.dy, m.vx, cur.x, cur.w, vpW());
+      if (side) { collapse(side); return; }
+      place(cur.x, cur.y);                         // kẹp lại trong màn hình
+      uiState.px = cur.x; uiState.py = cur.y;
+      saveUi();
+    });
+
+    makeDrag(bub, function (m) {
+      if (!m.moved) { expand(); return; }          // chạm (không kéo) = mở lại
+      var W = vpW();
+      place(nearestSide(cur.x, BUB, W) === 'left' ? EDGE : W - BUB - EDGE, cur.y);   // hít vào mép gần nhất
+      uiState.bx = cur.x; uiState.by = cur.y;
+      saveUi();
+    });
+
+    minB.addEventListener('click', function () { collapse(); });
+    closeB.addEventListener('click', function () { teardownPanel(); });
+
+    /* --- số liệu (chỉ cập nhật khi đang mở panel + tab hiện) --- */
+    function refresh() {
       try {
-        if (!document.getElementById('ss-panel')) { stopPanelTimer(); return; }
-        if (document.hidden) return;             // tab ẩn thì không cần cập nhật
         var nApi = 0;
         for (var i = 0; i < state.calls.length; i++) if (state.calls[i].api) nApi++;
-        cnt.textContent = 'API: ' + nApi + ' | req: ' + state.calls.length +
-          ' | blob: ' + Object.keys(state.blobs).length;
+        cnt.textContent = 'API ' + nApi + ' · req ' + state.calls.length + ' · blob ' + Object.keys(state.blobs).length;
         ttl.textContent = '♪ ' + fileSafe(getTitle());
       } catch (e) {}
+    }
+    function tick() {
+      if (!document.getElementById('ss-panel')) { stopPanelTimer(); return; }
+      if (document.hidden || uiState.bubble) return;
+      refresh();
+    }
+
+    var onResize = function () { try { showMode(); } catch (e) {} };
+    try { window.addEventListener('resize', onResize); } catch (e) {}
+    panelCleanup = function () { try { window.removeEventListener('resize', onResize); } catch (e) {} };
+
+    panelApi = {
+      collapse: collapse,
+      expand: expand,
+      isBubble: function () { return uiState.bubble; },
+      flash: function (c) { if (uiState.bubble) { try { bub.style.borderColor = c; } catch (e) {} } }
     };
-    upd();
-    try { panelTimer = window.setInterval(upd, 2500); } catch (e) {}
+
+    refresh();       // điền chữ trước để đo đúng chiều cao rồi mới đặt vị trí
+    showMode();
+    try { panelTimer = window.setInterval(tick, 2500); } catch (e) {}
     return P;
+  }
+
+  // ssBubble() = thu thành bong bóng · ssBubble(false) = mở lại panel
+  function ssBubble(on) {
+    panel(true);
+    if (!panelApi) return false;
+    if (on === false) panelApi.expand(); else panelApi.collapse();
+    return true;
   }
 
   /* ============ HELP ============ */
@@ -1141,6 +1366,7 @@
       console.log('   ssMidi()     → chỉ lấy file .mid mà trang đã tự tải về trình duyệt (không mở khóa gói trả phí).');
       console.log('   ssMerge()    → ghép các đoạn .mp3 đã bắt được thành 1 file (sắp theo số trong tên file).');
       console.log('   ssTitle()    → xem tên bài đang dùng đặt tên file | ssTitle("Tên bài") đặt tay | ssTitle("") đoán lại.');
+      console.log('   ssBubble()   → thu panel thành bong bóng tròn | ssBubble(false) mở lại. Trên panel: kéo thanh tiêu đề để di chuyển, vuốt ngang / kéo ra mép màn hình để thu nhỏ, chạm bong bóng để mở.');
       console.log('   ssLog()      → xem các request API đã bắt (giữa quá trình transcribe).');
       console.log('   ssCopy()     → copy toàn bộ log API (dán cho bot/mình xem nếu cần).');
       console.log('   ssPanel()    → ẩn/hiện panel góc dưới phải (có nút bấm sẵn).');
@@ -1157,7 +1383,7 @@
   function banner() {
     console.log(TAG + ' ═══ SS HELPER v' + V + ' — Songscription Helper ═══', CSS);
     console.log(TAG + ' Đã bắt fetch + XHR từ BÂY GIỜ. Dán TRƯỚC khi upload để không bỏ sót.', CSS);
-    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog() | ssCopy() | ssPanel()', CSS);
+    console.log(TAG + ' Lệnh: ssHelp() | ssScan() | ssSheet() | ssSheet(true) | ssAudio() | ssMidi() | ssMerge() | ssTitle() | ssLog() | ssCopy() | ssPanel() | ssBubble()', CSS);
     if (state.restored) {
       console.log(TAG + ' Phục hồi ' + state.restored + ' log API từ lần dán trước (localStorage).', CSS);
     }
@@ -1165,6 +1391,7 @@
 
   loadLog();
   loadTitle();
+  loadUi();
   hookFetch();
   hookXHR();
   hookUploads();
@@ -1183,6 +1410,7 @@
     copy: ssCopy,
     clear: ssClear,
     panel: panel,
+    bubble: ssBubble,
     help: ssHelp,
     lastCopied: null,
     _test: {
@@ -1199,6 +1427,9 @@
       absUrl: absUrl,
       looksApiUrl: looksApiUrl,
       stitchLayout: stitchLayout,
+      uiState: uiState,
+      swipeSide: swipeSide,
+      nearestSide: nearestSide,
       cleanTitle: cleanTitle,
       fileSafe: fileSafe,
       stripSiteName: stripSiteName,
@@ -1234,6 +1465,7 @@
   window.ssCopy = ssCopy;
   window.ssClear = ssClear;
   window.ssPanel = panel;
+  window.ssBubble = ssBubble;
   window.ssHelp = ssHelp;
 
   banner();
