@@ -809,6 +809,87 @@
   }
 
   /* ============================================================
+   * SHEET → PDF (no external libs; each sheet is one JPEG page)
+   * ============================================================ */
+  function toJpeg(src, w, h) {
+    return new Promise(function (resolve) {
+      try {
+        var c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        var ctx = c.getContext('2d');
+        if (!ctx) { resolve(null); return; }
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(src, 0, 0, w, h);
+        c.toBlob(function (b) { resolve(b && b.size ? b : null); }, 'image/jpeg', 0.92);
+      } catch (e) { resolve(null); }
+    });
+  }
+  // pages: [{ jpg: Uint8Array, pxW, pxH, w, h }] — w/h in PDF points
+  function buildPdf(pages) {
+    var enc = new TextEncoder();
+    var chunks = [], offsets = [], pos = 0, i;
+    function push(data) {
+      var u = typeof data === 'string' ? enc.encode(data) : data;
+      chunks.push(u); pos += u.length;
+    }
+    function obj(num, parts) {
+      offsets[num] = pos;
+      push(num + ' 0 obj\n');
+      parts.forEach(push);
+      push('\nendobj\n');
+    }
+    var n = pages.length;
+    var total = 2 + n * 3; // 1 catalog, 2 pages tree, then page/content/image per sheet
+    var kids = [];
+    for (i = 0; i < n; i++) kids.push((3 + i * 3) + ' 0 R');
+    push('%PDF-1.4\n');
+    obj(1, ['<< /Type /Catalog /Pages 2 0 R >>']);
+    obj(2, ['<< /Type /Pages /Count ' + n + ' /Kids [' + kids.join(' ') + '] >>']);
+    for (i = 0; i < n; i++) {
+      var pg = pages[i];
+      var pN = 3 + i * 3, cN = pN + 1, iN = pN + 2;
+      var content = 'q ' + pg.w + ' 0 0 ' + pg.h + ' 0 0 cm /Im' + i + ' Do Q';
+      obj(pN, ['<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pg.w + ' ' + pg.h + '] /Resources << /XObject << /Im' + i + ' ' + iN + ' 0 R >> >> /Contents ' + cN + ' 0 R >>']);
+      obj(cN, ['<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream']);
+      obj(iN, ['<< /Type /XObject /Subtype /Image /Width ' + pg.pxW + ' /Height ' + pg.pxH + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + pg.jpg.length + ' >>\nstream\n', pg.jpg, '\nendstream']);
+    }
+    var xrefPos = pos;
+    var x = 'xref\n0 ' + (total + 1) + '\n0000000000 65535 f \n';
+    for (i = 1; i <= total; i++) x += ('0000000000' + offsets[i]).slice(-10) + ' 00000 n \n';
+    push(x);
+    push('trailer\n<< /Size ' + (total + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefPos + '\n%%EOF\n');
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+  async function ssPdf() {
+    var jobs = collectImages();
+    if (!jobs.length) { logBox('No sheet-like canvas/SVG found.', '#f87171'); return { ok: false, files: [], skipped: [], reason: 'no-sheet' }; }
+    logBox('Building PDF from ' + jobs.length + ' sheet(s)...', '#60a5fa');
+    var pages = [], skipped = [], i, j, r, jb;
+    for (i = 0; i < jobs.length; i++) {
+      j = jobs[i];
+      r = j.type === 'canvas' ? await canvasToPng(j.el, 2) : await svgToPng(j.el, 2);
+      if (!r || !r.src) {
+        skipped.push({ type: j.type, idx: j.idx, err: (r && r.err) ? String(r.err.message || r.err).slice(0, 120) : 'render null' });
+        continue;
+      }
+      jb = await toJpeg(r.src, r.w, r.h);
+      if (!jb) { skipped.push({ type: j.type, idx: j.idx, err: 'jpeg encode failed' }); continue; }
+      pages.push({
+        jpg: new Uint8Array(await jb.arrayBuffer()),
+        pxW: r.w, pxH: r.h,
+        w: Math.max(1, Math.round(r.w * 0.375)), h: Math.max(1, Math.round(r.h * 0.375))
+      });
+      await sleep(50);
+    }
+    if (!pages.length) { logBox('PDF failed: no sheet could be rendered.', '#f87171'); return { ok: false, files: [], skipped: skipped }; }
+    var nm = getScoreName() + '.pdf';
+    dlBlob(nm, buildPdf(pages));
+    logBox('Saved ' + nm + ' (' + pages.length + ' page' + (pages.length > 1 ? 's' : '') + ')', '#34d399');
+    if (skipped.length) console.log(TAG + ' PDF skipped:', CSS, skipped);
+    return { ok: true, files: [nm], pages: pages.length, skipped: skipped };
+  }
+
+  /* ============================================================
    * AUDIO
    * ============================================================ */
   function perfMedia() {
@@ -1120,6 +1201,7 @@
       ['🔍 SCAN', function () { ssScan(); }, '#60a5fa'],
       ['📸 PNG', function () { ssSheet(false); }, '#fbbf24'],
       ['📜 Tall PNG', function () { ssSheet(true); }, '#f59e0b'],
+      ['📄 PDF', function () { ssPdf(); }, '#f472b6'],
       ['🎵 MIDI', function () { ssMidi(); }, '#22d3ee'],
       ['🎹 MIDI→MP3', function () { ssMidiMp3(); }, '#34d399'],
       ['🔊 AUDIO', function () { ssAudio(); }, '#a78bfa'],
@@ -1287,6 +1369,7 @@
       console.log('   ssScan()      → scan page.');
       console.log('   ssSheet()     → capture sheet → PNG (one per canvas/svg).');
       console.log('   ssSheet(true) → stitch all → one tall PNG.');
+      console.log('   ssPdf()       → sheet(s) → one PDF (one page per sheet).');
       console.log('   ssMidi()      → download real MIDI (junk filtered).');
       console.log('   ssMidiMp3()   → MIDI → MP3 (15s chunks @ 22050Hz, anti-reload).');
       console.log('   ssAudio()     → download page audio/video.');
@@ -1322,6 +1405,7 @@
     version: V,
     scan: ssScan,
     sheet: ssSheet,
+    pdf: ssPdf,
     audio: ssAudio,
     midi: ssMidi,
     midiToMp3: ssMidiMp3,
@@ -1351,6 +1435,7 @@
 
   window.ssScan = ssScan;
   window.ssSheet = ssSheet;
+  window.ssPdf = ssPdf;
   window.ssAudio = ssAudio;
   window.ssMidi = ssMidi;
   window.ssMidiMp3 = ssMidiMp3;
