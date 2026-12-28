@@ -1,5 +1,5 @@
 /* ============================================================
- * SS HELPER v1.9 — Songscription Helper (console tool)
+ * SS HELPER v2.0 — Songscription Helper (console tool, Bunny Console UI)
  * ------------------------------------------------------------
  * - AUTO-CLEAR cache on boot (maximum lag reduction)
  * - ANTI-RELOAD during MIDI→MP3 (beforeunload, location patch, resume)
@@ -15,7 +15,7 @@
 
   var TAG = '%c[SS]';
   var CSS = 'color:#fff;background:linear-gradient(90deg,#6d28d9,#a855f7);padding:2px 6px;border-radius:4px;font-weight:bold';
-  var V = '1.9';
+  var V = '2.0';
   var LS_LOG = '__SS_LOG_V1__';
   var LS_PANEL = '__SS_PANEL_V4__';
   var LS_CONVERT = '__SS_CONVERT_STATE__';
@@ -890,6 +890,130 @@
   }
 
   /* ============================================================
+   * SHEET SCAN — record by scrolling (no screen-capture permission,
+   * so it also works on iPhone Safari).
+   *   1. Press "Record Sheet", then scroll the sheet top → bottom.
+   *   2. Each sheet piece is captured once, while it is on screen.
+   *   3. Press "Stop & PDF": pieces are sorted by page position and
+   *      saved as one PDF (one page per piece).
+   * ============================================================ */
+  var scan = { active: false, timer: null, items: [], seen: null, busy: false, scale: 1.5 };
+
+  // Vertical scroll offset of the element's scroll container (or the window)
+  function scrollOffsetOf(el) {
+    var n = el.parentNode;
+    while (n && n !== document.body && n !== document.documentElement) {
+      try {
+        var cs = window.getComputedStyle(n);
+        if (/(auto|scroll)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 4) return n.scrollTop;
+      } catch (e) {}
+      n = n.parentNode;
+    }
+    return window.scrollY || (document.documentElement && document.documentElement.scrollTop) || 0;
+  }
+
+  function scanCanvasSource(cv, scale) {
+    var w = Math.min(Math.round(cv.width * scale), 8192);
+    var h = Math.min(Math.round(cv.height * scale), 8192);
+    return (w && h) ? { src: cv, w: w, h: h } : null;
+  }
+
+  function scanSvgSource(svgEl, scale) {
+    return new Promise(function (resolve) {
+      try {
+        var sz = svgSize(svgEl);
+        if (!sz.w || !sz.h) { resolve(null); return; }
+        var clone = svgEl.cloneNode(true);
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clone.setAttribute('width', sz.w);
+        clone.setAttribute('height', sz.h);
+        var img = new Image();
+        img.onload = function () {
+          resolve({ src: img, w: Math.min(Math.round(sz.w * scale), 8192), h: Math.min(Math.round(sz.h * scale), 8192) });
+        };
+        img.onerror = function () { resolve(null); };
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  async function scanCaptureVisible() {
+    if (scan.busy) return;
+    scan.busy = true;
+    try {
+      var jobs = collectImages(), vh = window.innerHeight;
+      for (var i = 0; i < jobs.length; i++) {
+        var el = jobs[i].el;
+        if (scan.seen.has(el)) continue;
+        var rect = el.getBoundingClientRect();
+        if (rect.height < 2 || rect.bottom < 0 || rect.top > vh) continue; // not on screen yet
+        var y = rect.top + scrollOffsetOf(el);
+        var s = jobs[i].type === 'canvas' ? scanCanvasSource(el, scan.scale) : await scanSvgSource(el, scan.scale);
+        if (!s || !s.src) continue;
+        var jb = await toJpeg(s.src, s.w, s.h);
+        if (!jb) continue;
+        scan.items.push({ y: y, w: s.w, h: s.h, jpg: new Uint8Array(await jb.arrayBuffer()) });
+        scan.seen.add(el);
+        logBox('Recording... ' + scan.items.length + ' piece(s) captured. Keep scrolling, then press Stop.', '#fbbf24');
+      }
+    } catch (e) {
+      logBox('Scan error: ' + String((e && e.message) || e).slice(0, 80), '#f87171');
+    } finally {
+      scan.busy = false;
+    }
+  }
+
+  function scanStart() {
+    if (scan.active) return { ok: true };
+    scan.active = true;
+    scan.items = [];
+    scan.seen = new WeakSet();
+    scan.timer = setInterval(scanCaptureVisible, 350);
+    scanCaptureVisible();
+    logBox('Recording. Scroll the sheet from top to bottom, then press Stop.', '#fbbf24');
+    return { ok: true };
+  }
+
+  async function scanStop() {
+    scan.active = false; // set synchronously so the button label flips at once
+    if (scan.timer) { clearInterval(scan.timer); scan.timer = null; }
+    while (scan.busy) await sleep(50);
+    var items = scan.items.slice().sort(function (a, b) { return a.y - b.y; });
+    var pages = [], lastKey = null;
+    items.forEach(function (it) {
+      var key = Math.round(it.y / 4) + 'x' + it.w + 'x' + it.h; // same piece captured twice
+      if (key === lastKey) return;
+      lastKey = key;
+      pages.push({
+        jpg: it.jpg, pxW: it.w, pxH: it.h,
+        w: Math.max(1, Math.round(it.w * 0.375)), h: Math.max(1, Math.round(it.h * 0.375))
+      });
+    });
+    scan.items = [];
+    if (!pages.length) {
+      logBox('Nothing captured. Scroll the sheet while recording.', '#f87171');
+      return { ok: false, files: [] };
+    }
+    var nm = getScoreName() + '-sheet.pdf';
+    dlBlob(nm, buildPdf(pages));
+    logBox('Saved ' + nm + ' (' + pages.length + ' piece' + (pages.length > 1 ? 's' : '') + ')', '#34d399');
+    return { ok: true, files: [nm], pages: pages.length };
+  }
+
+  var scanBtn = null;
+  function scanRefreshButton() {
+    if (!scanBtn) return;
+    scanBtn.innerHTML = bunnyIcon(scan.active ? 'stop' : 'rec') +
+      '<span>' + (scan.active ? 'Stop & PDF' : 'Record Sheet') + '</span>';
+  }
+
+  function scanToggle() {
+    var p = scan.active ? scanStop() : scanStart();
+    scanRefreshButton();
+    return p;
+  }
+
+  /* ============================================================
    * AUDIO
    * ============================================================ */
   function perfMedia() {
@@ -1085,275 +1209,224 @@
   }
 
   /* ============================================================
-   * UI v1.9 — PANEL only (no FAB). Opens automatically on load.
-   *   Close with ✕. Reopen with ssPanel().
-   *   Full-edge drag + resize. Position/size persist.
+   * UI v2.0 — BUNNY CONSOLE
+   *   Floating bunny bubble. Click it to open the panel; drag it anywhere.
+   *   "—" folds the panel back into the bubble, "✕" removes the UI
+   *   (run ssPanel() again to bring it back).
+   *   Icons and logo are hand-drawn inline SVG (no emoji).
+   *   Bubble and panel positions persist in localStorage.
    * ============================================================ */
-  function mkEl(tag, css, txt) {
-    var el = document.createElement(tag);
-    if (css) Object.keys(css).forEach(function (k) { try { el.style[k] = css[k]; } catch (e) {} });
-    if (txt != null) el.textContent = txt;
-    return el;
+  var BUNNY_LOGO =
+    '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="#2b2b2b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M22 30C18 12 22 4 27 6C32 8 30 24 30 30" fill="#d9d9d9"/>' +
+      '<path d="M42 30C46 12 42 4 37 6C32 8 34 24 34 30" fill="#d9d9d9"/>' +
+      '<path d="M16 38C16 28 24 26 32 26C40 26 48 28 48 38C48 48 42 54 32 54C22 54 16 48 16 38Z" fill="#ffffff"/>' +
+      '<circle cx="26" cy="40" r="2.4" fill="#2b2b2b" stroke="none"/>' +
+      '<circle cx="38" cy="40" r="2.4" fill="#2b2b2b" stroke="none"/>' +
+      '<path d="M29 46Q32 48 35 46" stroke-width="2"/>' +
+    '</svg>';
+
+  var BUNNY_ICONS = {
+    scan:  '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/>',
+    png:   '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2.5 11.5L6 8l3 2.5L11 9l2.5 2.5"/>',
+    tall:  '<rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7 5h2M7 8h2M7 11h2"/>',
+    pdf:   '<path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/><path d="M5.5 10.5h5"/>',
+    midi:  '<path d="M6 12V3.5l7-1.5v9"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="11.5" cy="10.5" r="1.5"/>',
+    mp3:   '<path d="M2.5 7v2M5 5.5v5M8 3v10M11 5.5v5M13.5 7v2"/>',
+    audio: '<path d="M2.5 6h2.5L8.5 3v10L5 10H2.5z"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5"/>',
+    log:   '<path d="M4 4h9M4 8h9M4 12h6"/>',
+    copy:  '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5v-7A1.5 1.5 0 0 1 5 2h6"/>',
+    clear: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 8.5h5.6l.7-8.5"/>',
+    close: '<path d="M4 4l8 8M12 4l-8 8"/>',
+    hide:  '<path d="M3 8h10"/>',
+    rec:   '<circle cx="8" cy="8" r="4.5" fill="currentColor"/>',
+    stop:  '<rect x="4.5" y="4.5" width="7" height="7" rx="1" fill="currentColor"/>'
+  };
+  function bunnyIcon(name) {
+    return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + BUNNY_ICONS[name] + '</svg>';
   }
+
+  var BUNNY_ACTIONS = [
+    { label: 'Scan',        icon: 'scan',  run: function () { return ssScan(); } },
+    { label: 'PNG',         icon: 'png',   run: function () { return ssSheet(false); } },
+    { label: 'Tall PNG',    icon: 'tall',  run: function () { return ssSheet(true); } },
+    { label: 'PDF',         icon: 'pdf',   run: function () { return ssPdf(); } },
+    { label: 'Record Sheet', icon: 'rec',  run: function () { return scanToggle(); }, toggle: true },
+    { label: 'MIDI',        icon: 'midi',  run: function () { return ssMidi(); } },
+    { label: 'MIDI to MP3', icon: 'mp3',   run: function () { return ssMidiMp3(); } },
+    { label: 'Audio',       icon: 'audio', run: function () { return ssAudio(); } },
+    { label: 'Log',         icon: 'log',   run: function () { return ssLog(30); } },
+    { label: 'Copy',        icon: 'copy',  run: function () { return ssCopy(); } },
+    { label: 'Clear',       icon: 'clear', run: function () { return ssClear(); } }
+  ];
+
+  var LS_BUNNY_BUBBLE = '__BUNNY_BUBBLE__';
+  var LS_BUNNY_PANEL = '__BUNNY_PANEL__';
+  var BUNNY_PANEL_W = 264;
+  var BUNNY_BUBBLE_SIZE = 52;
+  var BUNNY_CSS = `
+#bc-bubble{position:fixed;left:0;top:0;width:${BUNNY_BUBBLE_SIZE}px;height:${BUNNY_BUBBLE_SIZE}px;border-radius:50%;background:#f5f5f5;border:2px solid #2b2b2b;box-shadow:0 6px 16px rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;z-index:2147483646}
+#bc-bubble svg{width:40px;height:40px;pointer-events:none}
+#bc-panel{position:fixed;left:0;top:0;display:none;width:${BUNNY_PANEL_W}px;background:#161618;color:#e8e8ea;border:1px solid #2e2e32;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.5);font:12px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none;overflow:hidden;z-index:2147483646}
+#bc-head{display:flex;align-items:center;gap:8px;padding:9px 8px 9px 12px;border-bottom:1px solid #2e2e32;cursor:move;touch-action:none}
+#bc-head .bc-logo{width:24px;height:24px;flex:none;pointer-events:none}
+#bc-title{flex:1;font-weight:600;font-size:13px;letter-spacing:.2px}
+#bc-title small{display:block;font-weight:400;font-size:10px;color:#8a8a90}
+.bc-ibtn{width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:#8a8a90;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.bc-ibtn:hover{background:#26262a;color:#e8e8ea}
+.bc-ibtn svg{width:14px;height:14px}
+#bc-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:10px}
+.bc-btn{display:flex;align-items:center;gap:7px;padding:8px 9px;border:1px solid #2e2e32;border-radius:8px;background:#1f1f23;color:#e8e8ea;font:inherit;text-align:left;cursor:pointer;white-space:nowrap}
+.bc-btn:hover{background:#26262b;border-color:#5a5a62}
+.bc-btn:active{transform:translateY(1px)}
+.bc-btn svg{width:15px;height:15px;flex:none}
+#ss-panel-status{padding:8px 12px;border-top:1px solid #2e2e32;min-height:18px;font-size:11px;color:#9a9aa2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+`;
+
+  var bunny = { bubble: null, panel: null, style: null, busy: false };
+
   function logBox(msg, color) {
     console.log(TAG + ' ' + msg, CSS);
     try {
       var st = document.getElementById('ss-panel-status');
-      if (st) { st.textContent = msg.length > 90 ? msg.slice(0, 90) + '…' : msg; st.style.color = color || '#c4b5fd'; }
+      if (st) { st.textContent = msg.length > 90 ? msg.slice(0, 90) + '…' : msg; st.style.color = color || '#9a9aa2'; }
     } catch (e) {}
   }
 
-  var PANEL_STATE = { left: null, top: null, w: null, h: null };
-  function savePanelState() {
-    try { lsSet(LS_PANEL, JSON.stringify(PANEL_STATE)); } catch (e) {}
+  function bunnyRun(fn) {
+    if (bunny.busy) return;
+    bunny.busy = true;
+    logBox('Working...');
+    Promise.resolve().then(fn).then(function (r) {
+      bunny.busy = false;
+      if (r && r.ok === false) logBox('Nothing to export here. Open the sheet or song first.', '#f87171');
+    }, function (e) {
+      bunny.busy = false;
+      logBox('Error: ' + String((e && e.message) || e).slice(0, 90), '#f87171');
+    });
   }
-  function loadPanelState() {
-    try { var raw = lsGet(LS_PANEL); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; }
+
+  function bunnyLoadPos(key) {
+    try { var raw = lsGet(key); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+  }
+  function bunnySavePos(key, el) {
+    lsSet(key, JSON.stringify({ x: el.offsetLeft, y: el.offsetTop }));
+  }
+  function bunnyPlace(el, x, y) {
+    var mx = Math.max(0, window.innerWidth - el.offsetWidth);
+    var my = Math.max(0, window.innerHeight - el.offsetHeight);
+    el.style.left = Math.min(mx, Math.max(0, x)) + 'px';
+    el.style.top = Math.min(my, Math.max(0, y)) + 'px';
+  }
+  // Drag with pointer events (mouse, pen and touch). A press that never moves counts as a click.
+  function bunnyDrag(el, handle, onClick, onDrop) {
+    var down = false, moved = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    handle.addEventListener('pointerdown', function (e) {
+      if (e.target.closest && e.target.closest('button')) return;
+      down = true; moved = false;
+      sx = e.clientX; sy = e.clientY;
+      ox = el.offsetLeft; oy = el.offsetTop;
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    handle.addEventListener('pointermove', function (e) {
+      if (!down) return;
+      var dx = e.clientX - sx, dy = e.clientY - sy;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+      moved = true;
+      bunnyPlace(el, ox + dx, oy + dy);
+    });
+    handle.addEventListener('pointerup', function (e) {
+      if (!down) return;
+      down = false;
+      try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (moved) { if (onDrop) onDrop(); }
+      else if (onClick) onClick();
+    });
   }
 
-  function panel(forceShow) {
-    var old = document.getElementById('ss-panel');
-    if (old) {
-      // Save current pos/size before closing
-      PANEL_STATE.left = Math.round(parseFloat(old.style.left) || 0) || null;
-      PANEL_STATE.top = Math.round(parseFloat(old.style.top) || 0) || null;
-      PANEL_STATE.w = Math.round(parseFloat(old.style.width) || 0) || null;
-      PANEL_STATE.h = Math.round(parseFloat(old.style.height) || 0) || null;
-      old.remove();
-      savePanelState();
-      return null;
-    }
+  function buildBunny() {
+    if (bunny.bubble) return;
+    var root = document.body || document.documentElement;
 
-    var saved = loadPanelState();
-    var P = mkEl('div', {
-      position: 'fixed', zIndex: 2147483647,
-      background: 'linear-gradient(180deg,#1a1a2e 0%,#16213e 100%)',
-      color: '#e5e5f0',
-      border: '1px solid rgba(168,85,247,.4)',
-      borderRadius: '14px',
-      padding: '12px',
-      font: '12px/1.5 ui-monospace,Menlo,Consolas,monospace',
-      width: (saved.w || 280) + 'px',
-      height: (saved.h || 0) || 'auto',
-      minWidth: '220px', minHeight: '160px',
-      maxWidth: '500px', maxHeight: '600px',
-      boxShadow: '0 8px 32px rgba(0,0,0,.6), 0 0 0 1px rgba(168,85,247,.2)',
-      userSelect: 'none', touchAction: 'none',
-      backdropFilter: 'blur(10px)',
-      overflow: 'hidden',
-      display: 'flex', flexDirection: 'column'
+    bunny.style = document.createElement('style');
+    bunny.style.id = 'bunny-console-style';
+    bunny.style.textContent = BUNNY_CSS;
+    (document.head || document.documentElement).appendChild(bunny.style);
+
+    var bubble = document.createElement('div');
+    bubble.id = 'bc-bubble';
+    bubble.title = 'Bunny Console';
+    bubble.innerHTML = BUNNY_LOGO;
+
+    var P = document.createElement('div');
+    P.id = 'bc-panel';
+    P.innerHTML =
+      '<div id="bc-head">' +
+        BUNNY_LOGO.replace('<svg ', '<svg class="bc-logo" ') +
+        '<div id="bc-title">Bunny Console<small>SS Helper v' + V + '</small></div>' +
+        '<button class="bc-ibtn" data-act="hide" title="Hide to bubble">' + bunnyIcon('hide') + '</button>' +
+        '<button class="bc-ibtn" data-act="close" title="Close">' + bunnyIcon('close') + '</button>' +
+      '</div>' +
+      '<div id="bc-grid"></div>' +
+      '<div id="ss-panel-status">Ready.</div>';
+
+    root.appendChild(bubble);
+    root.appendChild(P);
+    bunny.bubble = bubble;
+    bunny.panel = P;
+
+    var grid = P.querySelector('#bc-grid');
+    BUNNY_ACTIONS.forEach(function (a) {
+      var b = document.createElement('button');
+      b.className = 'bc-btn';
+      b.innerHTML = bunnyIcon(a.icon) + '<span>' + a.label + '</span>';
+      b.addEventListener('click', function () { bunnyRun(a.run); });
+      grid.appendChild(b);
+      if (a.toggle) scanBtn = b;
     });
-    P.id = 'ss-panel';
+    P.querySelector('[data-act="hide"]').addEventListener('click', hideBunnyPanel);
+    P.querySelector('[data-act="close"]').addEventListener('click', destroyBunny);
 
-    if (typeof saved.left === 'number' && typeof saved.top === 'number') {
-      P.style.left = Math.max(0, Math.min(window.innerWidth - 100, saved.left)) + 'px';
-      P.style.top = Math.max(0, Math.min(window.innerHeight - 40, saved.top)) + 'px';
-    } else {
-      P.style.right = '16px'; P.style.bottom = '16px';
-    }
+    var bp = bunnyLoadPos(LS_BUNNY_BUBBLE);
+    bubble.style.display = 'flex';
+    bunnyPlace(bubble,
+      bp ? bp.x : window.innerWidth - BUNNY_BUBBLE_SIZE - 20,
+      bp ? bp.y : window.innerHeight - BUNNY_BUBBLE_SIZE - 20);
 
-    // Header
-    var head = mkEl('div', {
-      display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-      marginBottom: '8px', paddingBottom: '8px',
-      borderBottom: '1px solid rgba(168,85,247,.2)',
-      cursor: 'move', flexShrink: 0
+    bunnyDrag(bubble, bubble, openBunnyPanel, function () { bunnySavePos(LS_BUNNY_BUBBLE, bubble); });
+    bunnyDrag(P, P.querySelector('#bc-head'), null, function () { bunnySavePos(LS_BUNNY_PANEL, P); });
+  }
+
+  function openBunnyPanel() {
+    buildBunny();
+    bunny.bubble.style.display = 'none';
+    bunny.panel.style.display = 'block';
+    var p = bunnyLoadPos(LS_BUNNY_PANEL);
+    bunnyPlace(bunny.panel,
+      p ? p.x : window.innerWidth - BUNNY_PANEL_W - 20,
+      p ? p.y : 20);
+  }
+
+  function hideBunnyPanel() {
+    if (!bunny.panel) return;
+    if (bunny.panel.style.display === 'block') bunnySavePos(LS_BUNNY_PANEL, bunny.panel);
+    bunny.panel.style.display = 'none';
+    bunny.bubble.style.display = 'flex';
+  }
+
+  function destroyBunny() {
+    [bunny.bubble, bunny.panel, bunny.style].forEach(function (el) {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
     });
-    head.id = 'ss-panel-head';
-    var title = mkEl('div', { display: 'flex', alignItems: 'center', gap: '6px' });
-    var dot = mkEl('span', { width: '8px', height: '8px', borderRadius: '50%', background: 'linear-gradient(135deg,#34d399,#10b981)', boxShadow: '0 0 8px #34d399' }, '');
-    title.appendChild(dot);
-    title.appendChild(mkEl('b', { color: '#c4b5fd', fontSize: '13px', letterSpacing: '.5px' }, 'SS HELPER'));
-    title.appendChild(mkEl('span', { color: '#6b7280', fontSize: '10px' }, 'v' + V));
-    var closeBtn = mkEl('span', {
-      cursor: 'pointer', color: '#8888aa', padding: '2px 6px', fontSize: '14px',
-      borderRadius: '4px', transition: 'all .15s', lineHeight: '1'
-    }, '✕');
-    closeBtn.title = 'Close panel (reopen with ssPanel())';
-    closeBtn.addEventListener('mouseenter', function () { closeBtn.style.background = 'rgba(248,113,113,.2)'; closeBtn.style.color = '#f87171'; });
-    closeBtn.addEventListener('mouseleave', function () { closeBtn.style.background = ''; closeBtn.style.color = '#8888aa'; });
-    closeBtn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      PANEL_STATE.left = Math.round(parseFloat(P.style.left) || 0) || null;
-      PANEL_STATE.top = Math.round(parseFloat(P.style.top) || 0) || null;
-      PANEL_STATE.w = Math.round(parseFloat(P.style.width) || 0) || null;
-      PANEL_STATE.h = Math.round(parseFloat(P.style.height) || 0) || null;
-      P.remove();
-      savePanelState();
-      console.log(TAG + ' Panel closed. Type ssPanel() to reopen.', CSS);
-    });
-    head.appendChild(title);
-    head.appendChild(closeBtn);
+    bunny.bubble = bunny.panel = bunny.style = null;
+  }
 
-    // Counter
-    var cnt = mkEl('div', {
-      color: '#9ca3af', marginBottom: '8px', padding: '6px 8px',
-      background: 'rgba(0,0,0,.2)', borderRadius: '6px',
-      fontSize: '11px', display: 'flex', justifyContent: 'space-between',
-      flexShrink: 0
-    });
-    cnt.id = 'ss-panel-cnt';
-    cnt.innerHTML = '<span>API: <b style="color:#34d399">0</b></span><span>MIDI: <b style="color:#22d3ee">0</b></span>';
-
-    // Buttons grid
-    var btns = mkEl('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginBottom: '8px', flexShrink: 0 });
-    var defs = [
-      ['🔍 SCAN', function () { ssScan(); }, '#60a5fa'],
-      ['📸 PNG', function () { ssSheet(false); }, '#fbbf24'],
-      ['📜 Tall PNG', function () { ssSheet(true); }, '#f59e0b'],
-      ['📄 PDF', function () { ssPdf(); }, '#f472b6'],
-      ['🎵 MIDI', function () { ssMidi(); }, '#22d3ee'],
-      ['🎹 MIDI→MP3', function () { ssMidiMp3(); }, '#34d399'],
-      ['🔊 AUDIO', function () { ssAudio(); }, '#a78bfa'],
-      ['📋 LOG', function () { ssLog(30); }, '#34d399'],
-      ['📎 COPY', function () { ssCopy(); }, '#34d399'],
-      ['📖 HELP', function () { ssHelp(); }, '#e5e5f0'],
-      ['🗑️ CLEAR', function () { ssClear(); }, '#f87171']
-    ];
-    defs.forEach(function (d) {
-      var b = mkEl('button', {
-        padding: '7px 8px', background: 'rgba(255,255,255,.05)',
-        border: '1px solid rgba(168,85,247,.3)', borderRadius: '8px',
-        cursor: 'pointer', color: d[2], fontSize: '11px', fontWeight: '600',
-        transition: 'all .15s', fontFamily: 'inherit', outline: 'none'
-      }, d[0]);
-      b.addEventListener('mouseenter', function () {
-        b.style.background = 'rgba(168,85,247,.15)';
-        b.style.borderColor = d[2];
-        b.style.transform = 'translateY(-1px)';
-      });
-      b.addEventListener('mouseleave', function () {
-        b.style.background = 'rgba(255,255,255,.05)';
-        b.style.borderColor = 'rgba(168,85,247,.3)';
-        b.style.transform = '';
-      });
-      b.addEventListener('click', function (e) {
-        e.stopPropagation();
-        try { d[1](); } catch (err) { logBox('Error: ' + (err && err.message || err), '#f87171'); }
-      });
-      btns.appendChild(b);
-    });
-
-    // Status
-    var status = mkEl('div', {
-      color: '#c4b5fd', marginTop: 'auto', padding: '6px 8px',
-      background: 'rgba(0,0,0,.25)', borderRadius: '6px',
-      fontSize: '11px', minHeight: '18px', maxHeight: '54px',
-      overflow: 'hidden', lineHeight: '1.4', flexShrink: 0
-    }, 'Ready.');
-    status.id = 'ss-panel-status';
-
-    P.appendChild(head);
-    P.appendChild(cnt);
-    P.appendChild(btns);
-    P.appendChild(status);
-
-    // === FULL-EDGE DRAG + RESIZE ===
-    var EDGE = 10;
-    var dstate = { mode: null, sx: 0, sy: 0, x: 0, y: 0, w: 0, h: 0 };
-
-    function getMode(e) {
-      var t = e.touches ? e.touches[0] : e;
-      var r = P.getBoundingClientRect();
-      var x = t.clientX - r.left, y = t.clientY - r.top;
-      var W = r.width, H = r.height;
-      var inN = y < EDGE, inS = y > H - EDGE, inW = x < EDGE, inE = x > W - EDGE;
-      if (inN && inW) return 'nw';
-      if (inN && inE) return 'ne';
-      if (inS && inW) return 'sw';
-      if (inS && inE) return 'se';
-      if (inN) return 'n';
-      if (inS) return 's';
-      if (inW) return 'w';
-      if (inE) return 'e';
-      if (e.target === head || head.contains(e.target)) return 'move';
-      return null;
-    }
-    function cursorFor(mode) {
-      if (mode === 'n' || mode === 's') return 'ns-resize';
-      if (mode === 'e' || mode === 'w') return 'ew-resize';
-      if (mode === 'nw' || mode === 'se') return 'nwse-resize';
-      if (mode === 'ne' || mode === 'sw') return 'nesw-resize';
-      if (mode === 'move') return 'move';
-      return '';
-    }
-
-    function start(e) {
-      if (e.target.tagName === 'BUTTON') return;
-      var mode = getMode(e);
-      if (!mode) return;
-      var t = e.touches ? e.touches[0] : e;
-      var r = P.getBoundingClientRect();
-      dstate.mode = mode;
-      dstate.sx = t.clientX; dstate.sy = t.clientY;
-      dstate.x = r.left; dstate.y = r.top; dstate.w = r.width; dstate.h = r.height;
-      P.style.right = 'auto'; P.style.bottom = 'auto';
-      P.style.left = r.left + 'px'; P.style.top = r.top + 'px';
-      P.style.width = r.width + 'px'; P.style.height = r.height + 'px';
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    function move(e) {
-      if (!dstate.mode) {
-        var m = getMode(e);
-        P.style.cursor = cursorFor(m);
-        return;
-      }
-      var t = e.touches ? e.touches[0] : e;
-      var dx = t.clientX - dstate.sx, dy = t.clientY - dstate.sy;
-      var m = dstate.mode;
-      var x = dstate.x, y = dstate.y, w = dstate.w, h = dstate.h;
-      if (m === 'move') {
-        x = Math.max(0, Math.min(window.innerWidth - 60, dstate.x + dx));
-        y = Math.max(0, Math.min(window.innerHeight - 30, dstate.y + dy));
-      } else {
-        if (m.indexOf('e') >= 0) w = Math.max(220, Math.min(500, dstate.w + dx));
-        if (m.indexOf('s') >= 0) h = Math.max(160, Math.min(600, dstate.h + dy));
-        if (m.indexOf('w') >= 0) {
-          var newW = Math.max(220, Math.min(500, dstate.w - dx));
-          x = dstate.x + (dstate.w - newW);
-          w = newW;
-        }
-        if (m.indexOf('n') >= 0) {
-          var newH = Math.max(160, Math.min(600, dstate.h - dy));
-          y = dstate.y + (dstate.h - newH);
-          h = newH;
-        }
-      }
-      P.style.left = x + 'px'; P.style.top = y + 'px';
-      if (m !== 'move') { P.style.width = w + 'px'; P.style.height = h + 'px'; }
-    }
-    function end() {
-      if (!dstate.mode) return;
-      dstate.mode = null;
-      PANEL_STATE.left = Math.round(parseFloat(P.style.left) || 0);
-      PANEL_STATE.top = Math.round(parseFloat(P.style.top) || 0);
-      PANEL_STATE.w = Math.round(parseFloat(P.style.width) || 280);
-      PANEL_STATE.h = Math.round(parseFloat(P.style.height) || 0);
-      savePanelState();
-    }
-
-    P.addEventListener('mousedown', start);
-    P.addEventListener('touchstart', start, { passive: false });
-    P.addEventListener('mousemove', move);
-    P.addEventListener('touchmove', move, { passive: false });
-    window.addEventListener('mouseup', end);
-    window.addEventListener('touchend', end);
-
-    // === COUNTER UPDATE ===
-    function upd() {
-      try {
-        if (!document.getElementById('ss-panel')) return;
-        var apiN = state.calls.filter(function (c) { return c.api; }).length;
-        var midiN = Object.keys(state.midiBlobs).length;
-        cnt.innerHTML = '<span>API: <b style="color:#34d399">' + apiN + '</b></span><span>MIDI: <b style="color:#22d3ee">' + midiN + '</b></span>';
-      } catch (e) {}
-    }
-    upd();
-    try { if (window.__SS_UPD_INT__) clearInterval(window.__SS_UPD_INT__); window.__SS_UPD_INT__ = setInterval(upd, 1000); } catch (e) {}
-
-    (document.body || document.documentElement).appendChild(P);
-    return P;
+  // ssPanel(): toggle the panel (builds the UI first if needed)
+  function ssPanel() {
+    buildBunny();
+    if (bunny.panel.style.display === 'block') hideBunnyPanel();
+    else openBunnyPanel();
+    return null;
   }
 
   /* ============================================================
@@ -1362,7 +1435,7 @@
   function ssHelp() {
     try {
       console.groupCollapsed(TAG + ' SS HELPER v' + V + ' — HELP', CSS);
-      console.log('v1.9: panel opens automatically on load • no FAB • close with ✕, reopen with ssPanel().');
+      console.log('v2.0: bunny bubble on load • click it to open • drag anywhere • — folds, ✕ removes • ssPanel() toggles.');
       console.log('1. Paste this tool BEFORE uploading/clicking transcribe.');
       console.log('2. Upload song, wait for transcription.');
       console.log('3. Commands:');
@@ -1370,12 +1443,13 @@
       console.log('   ssSheet()     → capture sheet → PNG (one per canvas/svg).');
       console.log('   ssSheet(true) → stitch all → one tall PNG.');
       console.log('   ssPdf()       → sheet(s) → one PDF (one page per sheet).');
+      console.log('   ssRecordSheet() → scroll-record the sheet; press again → one PDF.');
       console.log('   ssMidi()      → download real MIDI (junk filtered).');
       console.log('   ssMidiMp3()   → MIDI → MP3 (15s chunks @ 22050Hz, anti-reload).');
       console.log('   ssAudio()     → download page audio/video.');
       console.log('   ssLog() / ssCopy() / ssClear() / ssPanel() / ssHelp().');
-      console.log('4. UI: panel auto-opens. Drag header to move; drag ANY edge/corner to resize (min 220×160).');
-      console.log('   Position + size persist in localStorage. Close with ✕, reopen via ssPanel().');
+      console.log('4. UI: bunny bubble appears on load. Click it to open the panel; drag bubble or panel header to move.');
+      console.log('   Position persists in localStorage. — folds the panel into the bubble, ✕ removes the UI (ssPanel() brings it back).');
       console.log('5. ANTI-RELOAD: during MIDI→MP3, location.reload/assign/replace blocked, beforeunload warns.');
       console.log('6. OPTIMIZED: 15s chunks, 22050Hz, free buffers after each chunk → low RAM, no lag.');
       console.log('7. AUTO-CLEAR: localStorage, sessionStorage, blob URLs, performance, Cache Storage, SW unregister, gc().');
@@ -1406,6 +1480,7 @@
     scan: ssScan,
     sheet: ssSheet,
     pdf: ssPdf,
+    recordSheet: scanToggle,
     audio: ssAudio,
     midi: ssMidi,
     midiToMp3: ssMidiMp3,
@@ -1413,7 +1488,7 @@
     log: ssLog,
     copy: ssCopy,
     clear: ssClear,
-    panel: panel,
+    panel: openBunnyPanel,
     help: ssHelp,
     scoreName: getScoreName,
     lastCopied: null,
@@ -1436,6 +1511,7 @@
   window.ssScan = ssScan;
   window.ssSheet = ssSheet;
   window.ssPdf = ssPdf;
+  window.ssRecordSheet = scanToggle;
   window.ssAudio = ssAudio;
   window.ssMidi = ssMidi;
   window.ssMidiMp3 = ssMidiMp3;
@@ -1443,10 +1519,10 @@
   window.ssLog = ssLog;
   window.ssCopy = ssCopy;
   window.ssClear = ssClear;
-  window.ssPanel = panel;
+  window.ssPanel = ssPanel;
   window.ssHelp = ssHelp;
   window.ssScoreName = getScoreName;
 
   banner();
-  panel(); // 👈 bật lên là hiện UI ngay
+  buildBunny(); // bong bóng hiện ngay, bấm vào để mở panel
 })();
